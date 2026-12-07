@@ -95,8 +95,7 @@ private struct MapSummary: View {
 
             if let scope = model.selectedScope {
                 Section("Scope") {
-                    LabeledContent("Context", value: scope.context)
-                    LabeledContent("Data source", value: scope.datasourceName.isEmpty ? scope.datasourceUID : scope.datasourceName)
+                    LabeledContent("Alertmanager", value: scope.address)
                     ForEach(scope.matchers) { matcher in
                         LabeledContent(matcher.label, value: "\(matcher.op.rawValue) \(matcher.value)")
                     }

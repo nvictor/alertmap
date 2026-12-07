@@ -4,103 +4,30 @@ import Testing
 
 @testable import AlertmapCore
 
-/// Stands in for the gcx executable. Records every call and answers from a closure.
-final class MockRunner: GCXRunning, @unchecked Sendable {
+/// Stands in for the network. Records every request and answers from a closure.
+final class MockTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
-    private var recorded: [[String]] = []
-    private var active = 0
-    private var peak = 0
-    let delay: UInt64
-    let respond: @Sendable ([String]) throws -> GCXResult
+    private var recorded: [URL] = []
+    let respond: @Sendable (URL) throws -> (Data, status: Int)
 
-    init(delay: UInt64 = 0, respond: @escaping @Sendable ([String]) throws -> GCXResult) {
-        self.delay = delay
+    init(respond: @escaping @Sendable (URL) throws -> (Data, status: Int)) {
         self.respond = respond
     }
 
-    convenience init(json: String) {
-        self.init { _ in GCXResult(exitCode: 0, stdout: Data(json.utf8)) }
+    convenience init(body: String, status: Int = 200) {
+        self.init { _ in (Data(body.utf8), status) }
     }
 
-    var calls: [[String]] { lock.withLock { recorded } }
-    var maxConcurrent: Int { lock.withLock { peak } }
+    var requests: [URL] { lock.withLock { recorded } }
 
-    func run(executable: URL, arguments: [String], timeout: TimeInterval) async throws -> GCXResult {
-        lock.withLock {
-            recorded.append(arguments)
-            active += 1
-            peak = max(peak, active)
-        }
-        defer { lock.withLock { active -= 1 } }
-        if delay > 0 { try await Task.sleep(nanoseconds: delay) }
-        return try respond(arguments)
+    func get(_ url: URL, timeout: TimeInterval) async throws -> (Data, status: Int) {
+        lock.withLock { recorded.append(url) }
+        return try respond(url)
     }
 }
 
-func gcx(_ runner: MockRunner, maxConcurrent: Int = 2) -> GCX {
-    GCX(runner: runner, executable: URL(fileURLWithPath: "/opt/homebrew/bin/gcx"), maxConcurrent: maxConcurrent)
-}
-
-func scope(_ matchers: [Matcher], uid: String = "ds-1") -> Scope {
-    Scope(name: "Payments Production", context: "prod", datasourceUID: uid, datasourceName: "Main", matchers: matchers)
-}
-
-@Suite struct LocatorTests {
-    @Test func findsHomebrewWithoutPath() throws {
-        let url = try GCXLocator.locate(override: nil, home: "/Users/me", path: "/usr/bin:/bin") { $0 == "/opt/homebrew/bin/gcx" }
-        #expect(url.path == "/opt/homebrew/bin/gcx")
-    }
-
-    @Test func findsLocalBin() throws {
-        let url = try GCXLocator.locate(override: "", home: "/Users/me", path: nil) { $0 == "/Users/me/.local/bin/gcx" }
-        #expect(url.path == "/Users/me/.local/bin/gcx")
-    }
-
-    @Test func overrideIsTheOnlyCandidate() {
-        #expect(throws: GCXError.notInstalled(searched: ["/custom/gcx"])) {
-            try GCXLocator.locate(override: "/custom/gcx", home: "/Users/me", path: nil) { $0 == "/opt/homebrew/bin/gcx" }
-        }
-    }
-
-    @Test func reportsWhereItLooked() {
-        do {
-            _ = try GCXLocator.locate(override: nil, home: "/Users/me", path: "/a") { _ in false }
-            Issue.record("expected an error")
-        } catch GCXError.notInstalled(let searched) {
-            #expect(searched.first == "/a/gcx")
-            #expect(searched.contains("/usr/local/bin/gcx"))
-        } catch {
-            Issue.record("unexpected \(error)")
-        }
-    }
-}
-
-@Suite struct ErrorTests {
-    static func failure(_ summary: String, exit: Int32 = 1, details: String = "boom") -> GCXResult {
-        let json = #"{"type":"gcx.error","schema_version":"1","error":{"summary":"\#(summary)","exitCode":\#(exit),"details":"\#(details)","suggestions":["Run `gcx login`"]}}"#
-        return GCXResult(exitCode: exit, stdout: Data(json.utf8))
-    }
-
-    @Test func classifiesByExitCodeAndSummary() {
-        #expect(GCXError.classify(Self.failure("API error", exit: 3)).isAuthentication)
-        #expect(GCXError.classify(Self.failure("Authentication failed")).isAuthentication)
-        #expect(GCXError.classify(Self.failure("Invalid configuration")) == .configuration("boom\nRun `gcx login`"))
-        #expect(GCXError.classify(Self.failure("Network error")) == .network("boom\nRun `gcx login`"))
-        #expect(GCXError.classify(Self.failure("Endpoint not available")) == .unavailable("boom\nRun `gcx login`"))
-        #expect(GCXError.classify(Self.failure("Invalid query")) == .invalidQuery("boom\nRun `gcx login`"))
-    }
-
-    @Test func fallsBackToStderr() {
-        let result = GCXResult(exitCode: 1, stdout: Data(), stderr: Data("Error: something odd".utf8))
-        #expect(GCXError.classify(result) == .failed(exitCode: 1, summary: "gcx failed", detail: "Error: something odd"))
-    }
-
-    @Test func redactsCredentials() {
-        let text = Redactor.redact(
-            "Authorization: Bearer abc.def-123 token=glsa_SECRETsecret_1234 https://user:pass@grafana.example/api?api_key=xyz")
-        for secret in ["abc.def-123", "glsa_SECRET", "user:pass", "xyz"] { #expect(!text.contains(secret)) }
-        #expect(GCXError.classify(Self.failure("API error", details: "sent Bearer abc123")).recoverySuggestion?.contains("abc123") == false)
-    }
+func scope(_ matchers: [Matcher], host: String = "localhost", port: Int = 9093) -> Scope {
+    Scope(name: "Payments Production", host: host, port: port, matchers: matchers)
 }
 
 @Suite struct ScopeTests {
@@ -111,11 +38,10 @@ func scope(_ matchers: [Matcher], uid: String = "ds-1") -> Scope {
         for pattern in [".*", ".+", "(.*)", "a|", "x*"] {
             #expect(throws: ScopeError.unrestricted) { try scope([Matcher(label: "namespace", op: .regex, value: pattern)]).validated(for: .labels) }
         }
-        #expect(throws: ScopeError.missingContext) {
-            try Scope(name: "x", datasourceUID: "u", matchers: [Matcher(label: "a", value: "b")]).validated(for: .labels)
-        }
-        #expect(throws: ScopeError.missingDatasource) {
-            try Scope(name: "x", context: "c", matchers: [Matcher(label: "a", value: "b")]).validated(for: .labels)
+        let matchers = [Matcher(label: "a", value: "b")]
+        #expect(throws: ScopeError.missingHost) { try scope(matchers, host: "").validated(for: .labels) }
+        for port in [0, -1, 65536] {
+            #expect(throws: ScopeError.invalidPort) { try scope(matchers, port: port).validated(for: .labels) }
         }
     }
 
@@ -125,7 +51,9 @@ func scope(_ matchers: [Matcher], uid: String = "ds-1") -> Scope {
         #expect(throws: ScopeError.invalidLabel("namespace")) { try scope([Matcher(label: "namespace", value: "x")]).validated(for: .traceQL) }
         #expect(throws: ScopeError.invalidValue(label: "a")) { try scope([Matcher(label: "a", value: "x\ny")]).validated(for: .labels) }
         #expect(throws: ScopeError.invalidRegex(label: "a")) { try scope([Matcher(label: "a", op: .regex, value: "pay(")]).validated(for: .labels) }
-        #expect(throws: ScopeError.invalidDatasource("../x")) { try scope([Matcher(label: "a", value: "b")], uid: "../x").validated(for: .labels) }
+        for host in ["http://localhost", "localhost:9093", "a/b", "user@host", "a b", "host?x", "[::1]/x"] {
+            #expect(throws: ScopeError.invalidHost(host)) { try scope([Matcher(label: "a", value: "b")], host: host).validated(for: .labels) }
+        }
     }
 
     @Test func rendersEveryMatcherAndEscapesValues() throws {
@@ -150,7 +78,7 @@ func scope(_ matchers: [Matcher], uid: String = "ds-1") -> Scope {
         var other = base
         other.matchers[0].value = "9"
         var moved = base
-        moved.context = "staging"
+        moved.port = 9094
         #expect(base.key == reordered.key)
         #expect(base.key != other.key)
         #expect(base.key != moved.key)
@@ -199,97 +127,13 @@ func scope(_ matchers: [Matcher], uid: String = "ds-1") -> Scope {
         #expect(store.load().map(\.key) == kept.map(\.key))
     }
 
-    @Test func importAcceptsAFileWithoutADatasourceName() throws {
+    @Test func scopesWithoutAnAddressGetTheDefaultOne() throws {
         let json = """
             {"version":1,"scopes":[{"id":"D74453B8-06B6-4AD8-870F-9A10B8FA9AA1","name":"A","context":"prod",
              "datasourceUID":"abc","matchers":[{"label":"namespace","operator":"=","value":"a"}]}]}
             """
         let scopes = try ScopeStore(url: URL(fileURLWithPath: "/dev/null")).decode(Data(json.utf8), dialect: .labels)
-        #expect(scopes.first?.datasourceName == "abc")
-    }
-}
-
-@Suite struct GCXTests {
-    @Test func listsContextsAndDatasourcesWithExplicitContext() async throws {
-        let runner = MockRunner { arguments in
-            let json =
-                arguments.contains("list-contexts")
-                ? #"{"contexts":[{"current":true,"name":"default"},{"current":false,"name":"prod","server":"https://g.example"}]}"#
-                : #"{"datasources":[{"uid":"abc","name":"Main","type":"loki","url":"","access":"proxy","default":false,"readOnly":false}]}"#
-            return GCXResult(exitCode: 0, stdout: Data(json.utf8))
-        }
-        let client = gcx(runner)
-        let contexts = try await client.contexts()
-        #expect(contexts.map(\.name) == ["default", "prod"])
-        #expect(contexts[1].server == "https://g.example")
-        let sources = try await client.datasources(context: "prod", type: "loki")
-        #expect(sources == [GCXDatasource(uid: "abc", name: "Main", type: "loki")])
-        #expect(runner.calls[1] == ["--agent", "datasources", "list", "--type", "loki", "--context", "prod", "-o", "json"])
-        // Nothing ever switches the global context.
-        #expect(!runner.calls.joined().contains("use-context"))
-    }
-
-    @Test func missingExecutableFailsBeforeRunning() async {
-        let runner = MockRunner(json: "{}")
-        let client = GCX(runner: runner, executable: nil)
-        await #expect(throws: GCXError.self) { try await client.contexts() }
-        #expect(runner.calls.isEmpty)
-    }
-
-    @Test func surfacesAuthFailuresAndMalformedOutput() async {
-        let expired = gcx(MockRunner { _ in ErrorTests.failure("Authentication failed", exit: 3) })
-        do {
-            _ = try await expired.contexts()
-            Issue.record("expected an error")
-        } catch {
-            #expect((error as? GCXError)?.isAuthentication == true)
-            #expect((error as? GCXError)?.recoverySuggestion?.contains("gcx login") == true)
-        }
-        let garbage = gcx(MockRunner(json: "<html>login</html>"))
-        do {
-            _ = try await garbage.contexts()
-            Issue.record("expected an error")
-        } catch GCXError.malformed {
-        } catch {
-            Issue.record("unexpected \(error)")
-        }
-        #expect(await expired.diagnostics.last?.failure != nil)
-    }
-
-    @Test func boundsConcurrency() async throws {
-        let runner = MockRunner(delay: 20_000_000) { _ in GCXResult(exitCode: 0, stdout: Data(#"{"contexts":[]}"#.utf8)) }
-        let client = gcx(runner, maxConcurrent: 2)
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<8 { group.addTask { _ = try await client.contexts() } }
-            try await group.waitForAll()
-        }
-        #expect(runner.calls.count == 8)
-        #expect(runner.maxConcurrent <= 2)
-    }
-
-    @Test func cancellationStopsTheCall() async {
-        let runner = MockRunner(delay: 5_000_000_000) { _ in GCXResult(exitCode: 0, stdout: Data("{}".utf8)) }
-        let client = gcx(runner)
-        let task = Task { try await client.contexts() }
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        task.cancel()
-        let result = await task.result
-        #expect(throws: CancellationError.self) { try result.get() }
-    }
-
-    @Test func realProcessTimesOutAndSeparatesStreams() async throws {
-        let runner = ProcessRunner()
-        let shell = URL(fileURLWithPath: "/bin/sh")
-        let ok = try await runner.run(executable: shell, arguments: ["-c", "echo out; echo err >&2; exit 4"], timeout: 5)
-        #expect(ok.exitCode == 4)
-        #expect(String(decoding: ok.stdout, as: UTF8.self) == "out\n")
-        #expect(String(decoding: ok.stderr, as: UTF8.self) == "err\n")
-        await #expect(throws: GCXError.timedOut(seconds: 1)) {
-            try await runner.run(executable: shell, arguments: ["-c", "sleep 30"], timeout: 1)
-        }
-        await #expect(throws: GCXError.outputTooLarge(megabytes: 0)) {
-            try await ProcessRunner(maxOutputBytes: 1000).run(executable: shell, arguments: ["-c", "head -c 100000 /dev/zero"], timeout: 5)
-        }
+        #expect(scopes.first?.address == "localhost:9093")
     }
 }
 

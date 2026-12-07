@@ -6,7 +6,7 @@ import SwiftUI
 @Observable
 final class AppModel {
     struct Blocker: Equatable {
-        enum Action { case retry, scopes, settings }
+        enum Action { case retry, scopes }
         var title: String
         var detail: String
         var symbol: String
@@ -16,14 +16,12 @@ final class AppModel {
     enum Phase: Equatable {
         case loading
         case loaded
-        /// Nothing can be shown until the user does something: install gcx, log in, pick a scope.
+        /// Nothing can be shown until the user does something: set up a scope, start the port-forward.
         case blocked(Blocker)
     }
 
     // MARK: Settings (persisted)
 
-    /// Where gcx is, when the user chose it. Empty means find it automatically.
-    var gcxPath: String { didSet { defaults.set(gcxPath, forKey: "gcxPath"); if gcxPath != oldValue { reconnect() } } }
     /// Seconds between refreshes. Zero turns auto refresh off.
     var refreshInterval: Int { didSet { defaults.set(refreshInterval, forKey: "refreshInterval"); if refreshInterval != oldValue { reload() } } }
     var paletteID: String { didSet { defaults.set(paletteID, forKey: "palette") } }
@@ -55,9 +53,6 @@ final class AppModel {
     private(set) var phase: Phase = .loading
     private(set) var snapshot: Snapshot?
     private(set) var tree = TreeNode.empty(AppInfo.name)
-    private(set) var contexts: [GCXContext] = []
-    private(set) var gcxLocation: String?
-    private(set) var gcxVersion: String?
     private(set) var isRefreshing = false
     /// Set when a refresh fails while older data of the same scope is still on screen.
     private(set) var refreshError: String?
@@ -66,18 +61,16 @@ final class AppModel {
     /// The Settings tab to show next time Settings opens.
     var settingsTab = "general"
 
-    let gcx = GCX()
+    private let client = Alertmanager()
     let demo = ProcessInfo.processInfo.arguments.contains("--demo")
     private let store = ScopeStore(appName: AppInfo.name)
     private let defaults = UserDefaults.standard
     private var loop: Task<Void, Never>?
     private var generation = 0
-    private var prepared = false
     /// Scope plus query settings of the data on screen. Data is dropped the moment this changes.
     private var dataKey: String?
 
     init() {
-        gcxPath = defaults.string(forKey: "gcxPath") ?? ""
         refreshInterval = defaults.object(forKey: "refreshInterval") as? Int ?? AppInfo.defaultRefresh
         paletteID = defaults.string(forKey: "palette") ?? Palette.classic.id
         showInspector = defaults.object(forKey: "showInspector") as? Bool ?? true
@@ -101,9 +94,6 @@ final class AppModel {
     var zoomNode: TreeNode { zoomID.flatMap(tree.find) ?? tree }
     var breadcrumb: [TreeNode] { tree.path(to: zoomNode.id) ?? [tree] }
     var notes: [String] { snapshot?.notes(settings) ?? [] }
-    /// Grafana URL of the active context, when gcx reports one.
-    var server: String? { contexts.first { $0.name == selectedScope?.context }?.server }
-
     private var currentKey: String? { selectedScope.map { $0.key + "\u{1D}" + settings.queryKey } }
 
     // MARK: Loading
@@ -137,13 +127,6 @@ final class AppModel {
         if selectedScope == nil { selectedScopeID = nil }
     }
 
-    /// Data sources a scope can point at, for the scope editor. Connection metadata only, no telemetry.
-    func datasources(context: String) async throws -> [GCXDatasource] {
-        if demo { return AppInfo.builtinDatasources }
-        try await prepare()
-        return AppInfo.builtinDatasources + (try await gcx.datasources(context: context, type: AppInfo.datasourceType))
-    }
-
     /// Drops everything on screen when the scope or the query settings changed, then loads again.
     @discardableResult
     private func dataChanged() -> Bool {
@@ -162,21 +145,6 @@ final class AppModel {
         return true
     }
 
-    private func reconnect() {
-        prepared = false
-        dataKey = nil
-        dataChanged()
-    }
-
-    private func prepare() async throws {
-        guard !prepared else { return }
-        gcxLocation = nil
-        gcxLocation = try await gcx.locate(override: gcxPath).path
-        gcxVersion = try? await gcx.version()
-        contexts = try await gcx.contexts()
-        prepared = true
-    }
-
     private func refresh() async {
         generation += 1
         let current = generation
@@ -184,19 +152,15 @@ final class AppModel {
         defer { if current == generation { isRefreshing = false } }
 
         if demo {
-            contexts = [GCXContext(name: "demo", current: true, server: "https://grafana.example")]
-            gcxLocation = "Demo mode, gcx is not used"
             show(Demo.snapshot(settings: settings))
             return
         }
         do {
-            try await prepare()
-            guard current == generation else { return }
             guard let scope = selectedScope else {
                 phase = .blocked(
                     Blocker(
                         title: scopes.isEmpty ? "Create a scope" : "Choose a scope",
-                        detail: "\(AppInfo.name) only queries inside a named scope: a gcx context, a data source, and matchers that narrow the data. Nothing is fetched until one is selected.",
+                        detail: "\(AppInfo.name) reads Alertmanager inside a named scope: the host and port to connect to, and matchers that narrow the data. Nothing is fetched until one is selected.",
                         symbol: "scope", action: .scopes))
                 return
             }
@@ -208,7 +172,7 @@ final class AppModel {
                     Blocker(title: "\"\(scope.name)\" is not a usable scope", detail: error.localizedDescription, symbol: "scope", action: .scopes))
                 return
             }
-            let fresh = try await Loader.load(gcx: gcx, scope: valid, settings: settings)
+            let fresh = try await Loader.load(client: client, scope: valid, settings: settings)
             // A scope switch may have started a newer refresh while this one was in flight.
             guard current == generation, !Task.isCancelled else { return }
             show(fresh)
@@ -248,13 +212,9 @@ final class AppModel {
     static func describe(_ error: Error) -> Blocker {
         let title = (error as? LocalizedError)?.errorDescription ?? "The data could not be loaded"
         let detail = (error as? LocalizedError)?.recoverySuggestion ?? error.localizedDescription
-        switch error as? GCXError {
-        case .notInstalled, .launchFailed:
-            return Blocker(title: title, detail: detail, symbol: "terminal", action: .settings)
-        case .authentication, .configuration:
-            return Blocker(title: title, detail: detail, symbol: "lock.trianglebadge.exclamationmark", action: .retry)
-        case .network, .timedOut:
-            return Blocker(title: title, detail: detail, symbol: "wifi.exclamationmark", action: .retry)
+        switch error as? AlertmanagerError {
+        case .unreachable, .timedOut:
+            return Blocker(title: title, detail: detail, symbol: "wifi.exclamationmark", action: .scopes)
         default:
             return Blocker(title: title, detail: detail, symbol: "exclamationmark.triangle", action: .retry)
         }

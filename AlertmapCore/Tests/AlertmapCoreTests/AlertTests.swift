@@ -3,7 +3,7 @@ import Testing
 
 @testable import AlertmapCore
 
-/// The shape Alertmanager's `GET /api/v2/alerts` returns, as gcx prints it.
+/// The shape Alertmanager's `GET /api/v2/alerts` returns.
 let alertsFixture = #"""
     [
       {
@@ -54,39 +54,64 @@ func snapshot() throws -> Snapshot {
             Matcher(label: "namespace", op: .regex, value: "pay.+|check out"),
             Matcher(label: "team", op: .notEqual, value: "a&b=\"c\""),
         ]).validated(for: .labels)
-        let arguments = AlertCommands.alerts(valid).arguments
-        #expect(arguments.count == 7)
-        #expect(arguments[0...1] == ["--agent", "api"])
-        #expect(arguments[3...] == ["--context", "prod", "-o", "json"])
         #expect(
-            arguments[2]
-                == "/api/alertmanager/ds-1/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=true"
+            Alertmanager.alertsURL(valid).absoluteString
+                == "http://localhost:9093/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=true"
                 + "&filter=cluster%3D%22prod-east%22"
                 + "&filter=namespace%3D~%22pay.%2B%7Ccheck%20out%22"
                 + "&filter=team%21%3D%22a%26b%3D%5C%22c%5C%22%22")
-        // Read-only: no method override, no body.
-        #expect(!arguments.contains("-X") && !arguments.contains("-d") && !arguments.contains("--data"))
+    }
+
+    @Test func connectsToTheChosenHostAndPort() throws {
+        for (host, expected) in [("10.0.0.5", "10.0.0.5"), ("am.internal", "am.internal"), ("::1", "[::1]"), ("[::1]", "[::1]")] {
+            let valid = try scope([Matcher(label: "a", value: "b")], host: host, port: 19093).validated(for: .labels)
+            #expect(Alertmanager.alertsURL(valid).absoluteString.hasPrefix("http://\(expected):19093/api/v2/alerts?"))
+        }
     }
 
     @Test func noQueryWithoutAValidScope() async throws {
-        let runner = MockRunner(json: "[]")
-        let client = gcx(runner)
-        // A raw scope cannot reach gcx: `alerts` only takes a `ValidatedScope`, and validation refuses this one.
+        let transport = MockTransport(body: "[]")
+        // A raw scope cannot be queried: `alerts` only takes a `ValidatedScope`, and validation refuses this one.
         #expect(throws: ScopeError.self) { try scope([]).validated(for: AppInfo.dialect) }
-        #expect(runner.calls.isEmpty)
+        #expect(transport.requests.isEmpty)
 
         let valid = try scope([Matcher(label: "namespace", value: "payments")]).validated(for: AppInfo.dialect)
-        let loaded = try await Loader.load(gcx: client, scope: valid, settings: MapSettings(), now: now)
+        let loaded = try await Loader.load(client: Alertmanager(transport: transport), scope: valid, settings: MapSettings(), now: now)
         #expect(loaded.isEmpty)
         #expect(loaded.scopeKey == valid.key)
-        #expect(runner.calls.count == 1)
-        #expect(runner.calls[0][2].contains("filter=namespace%3D%22payments%22"))
+        #expect(transport.requests == [Alertmanager.alertsURL(valid)])
+    }
+}
+
+@Suite struct AlertmanagerErrorTests {
+    private func failure(_ client: Alertmanager) async throws -> Error? {
+        let valid = try scope([Matcher(label: "namespace", value: "payments")]).validated(for: .labels)
+        do {
+            _ = try await client.alerts(valid)
+            return nil
+        } catch {
+            return error
+        }
     }
 
-    @Test func rulesCommandsAreNeverUsed() throws {
-        let valid = try scope([Matcher(label: "namespace", value: "payments")]).validated(for: .labels)
-        let arguments = AlertCommands.alerts(valid).arguments
-        #expect(!arguments.contains("alert") && !arguments.contains("rules"))
+    @Test func failuresAreErrorsNotAnEmptyMap() async throws {
+        let wrongShape = try await failure(Alertmanager(transport: MockTransport(body: #"{"message":"x"}"#)))
+        #expect(wrongShape?.localizedDescription == "The response is not from Alertmanager")
+
+        let notFound = try await failure(Alertmanager(transport: MockTransport(body: "nope", status: 404)))
+        #expect(notFound as? AlertmanagerError == .rejected(status: 404, detail: "nope"))
+
+        let huge = try await failure(Alertmanager(transport: MockTransport(body: "[    ]"), maxBytes: 2))
+        #expect(huge as? AlertmanagerError == .tooLarge(megabytes: 0))
+    }
+
+    @Test func networkFailuresNameTheAddress() async throws {
+        let slow = try await failure(Alertmanager(transport: MockTransport { _ in throw URLError(.timedOut) }))
+        #expect(slow as? AlertmanagerError == .timedOut(address: "localhost:9093"))
+        let down = try await failure(Alertmanager(transport: MockTransport { _ in throw URLError(.cannotConnectToHost) }))
+        #expect(down?.localizedDescription == "Could not reach Alertmanager at localhost:9093")
+        let cancelled = try await failure(Alertmanager(transport: MockTransport { _ in throw URLError(.cancelled) }))
+        #expect(cancelled is CancellationError)
     }
 }
 
@@ -101,18 +126,6 @@ func snapshot() throws -> Snapshot {
         #expect(alerts[1].isSuppressed && alerts[1].silencedBy == ["s-1"] && alerts[1].generatorURL == nil)
         #expect(alerts[2].startsAt == nil)
         #expect(alerts[3].state == .unprocessed && alerts[3].startsAt != nil)
-    }
-
-    @Test func malformedResponseIsAnErrorNotAnEmptyMap() async throws {
-        let client = gcx(MockRunner(json: #"{"message":"unauthorized"}"#))
-        let valid = try scope([Matcher(label: "namespace", value: "payments")]).validated(for: .labels)
-        do {
-            _ = try await client.alerts(valid)
-            Issue.record("expected an error")
-        } catch GCXError.malformed {
-        } catch {
-            Issue.record("unexpected \(error)")
-        }
     }
 
     @Test func severityIsConfigurableAndUnknownStaysUnknown() throws {

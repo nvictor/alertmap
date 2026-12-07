@@ -131,26 +131,3 @@ public struct SeverityConfig: Codable, Equatable, Sendable {
         return nil
     }
 }
-
-public enum AlertCommands {
-    /// Scoped alert instances from one Alertmanager, through Grafana's authenticated proxy.
-    /// Every scope matcher becomes a `filter` parameter, so Alertmanager does the filtering.
-    public static func alerts(_ scope: ValidatedScope) -> GCXInvocation {
-        var unreserved = CharacterSet.alphanumerics
-        unreserved.insert(charactersIn: "-._~")
-        func encode(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: unreserved) ?? "" }
-
-        var query = ["active=true", "silenced=true", "inhibited=true", "unprocessed=true"]
-        query += scope.labelMatchers.map { "filter=" + encode($0) }
-        let path = "/api/alertmanager/\(encode(scope.scope.datasourceUID))/api/v2/alerts?" + query.joined(separator: "&")
-        return GCXInvocation(
-            ["api", path, "--context", scope.scope.context, "-o", "json"],
-            summary: "api /api/alertmanager/<uid>/api/v2/alerts (\(scope.scope.matchers.count) filters)")
-    }
-}
-
-extension GCX {
-    public func alerts(_ scope: ValidatedScope) async throws -> [Alert] {
-        try Self.decode([Alert].self, from: try await run(AlertCommands.alerts(scope)))
-    }
-}

@@ -49,46 +49,50 @@ public enum ScopeDialect: Sendable {
     case traceQL
 }
 
-/// A named, reusable restriction: which connection, which data source, and which subset of its telemetry.
+/// A named, reusable restriction: where Alertmanager is, and which subset of its alerts.
 public struct Scope: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
     public var name: String
-    /// gcx context name.
-    public var context: String
-    public var datasourceUID: String
-    /// Shown in the UI. The UID is what queries use.
-    public var datasourceName: String
+    /// Where Alertmanager listens, normally the local end of a port-forward.
+    public var host: String
+    public var port: Int
     public var matchers: [Matcher]
 
+    public static let defaultHost = "localhost"
+    public static let defaultPort = 9093
+
     public init(
-        id: UUID = UUID(), name: String = "", context: String = "", datasourceUID: String = "",
-        datasourceName: String = "", matchers: [Matcher] = []
+        id: UUID = UUID(), name: String = "", host: String = Scope.defaultHost, port: Int = Scope.defaultPort,
+        matchers: [Matcher] = []
     ) {
         self.id = id
         self.name = name
-        self.context = context
-        self.datasourceUID = datasourceUID
-        self.datasourceName = datasourceName
+        self.host = host
+        self.port = port
         self.matchers = matchers
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, context, datasourceUID, datasourceName, matchers }
+    enum CodingKeys: String, CodingKey { case id, name, host, port, matchers }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
-        context = try container.decode(String.self, forKey: .context)
-        datasourceUID = try container.decode(String.self, forKey: .datasourceUID)
-        // Only used for display, so a hand-written file may leave it out.
-        datasourceName = try container.decodeIfPresent(String.self, forKey: .datasourceName) ?? datasourceUID
+        // Scopes saved before 0.2.0 have no address. They keep their matchers and get the default one.
+        host = try container.decodeIfPresent(String.self, forKey: .host) ?? Self.defaultHost
+        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort
         matchers = try container.decode([Matcher].self, forKey: .matchers)
+    }
+
+    /// `host:port`, with an IPv6 host in brackets.
+    public var address: String {
+        host.contains(":") && !host.hasPrefix("[") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     /// Identifies the data a scope selects. Cached data is only reused under the same key.
     public var key: String {
         let rendered = matchers.map { "\($0.label)\($0.op.rawValue)\($0.value)" }.sorted().joined(separator: "\u{1F}")
-        return [context, datasourceUID, rendered].joined(separator: "\u{1E}")
+        return [address, rendered].joined(separator: "\u{1E}")
     }
 
     /// One line for the toolbar and tooltips, such as `cluster="prod", namespace="payments"`.
@@ -99,11 +103,12 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
     /// The only way to get a scope that queries accept.
     public func validated(for dialect: ScopeDialect) throws -> ValidatedScope {
         if name.trimmingCharacters(in: .whitespaces).isEmpty { throw ScopeError.missingName }
-        if context.isEmpty { throw ScopeError.missingContext }
-        if datasourceUID.isEmpty { throw ScopeError.missingDatasource }
-        guard datasourceUID.range(of: "^[A-Za-z0-9_.:-]+$", options: .regularExpression) != nil else {
-            throw ScopeError.invalidDatasource(datasourceUID)
+        if host.isEmpty { throw ScopeError.missingHost }
+        // A host name, an IPv4 address, or an IPv6 address. No scheme, port, or path.
+        guard host.range(of: "^([A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:.]+\\]|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$", options: .regularExpression) != nil else {
+            throw ScopeError.invalidHost(host)
         }
+        guard (1...65535).contains(port) else { throw ScopeError.invalidPort }
         if matchers.isEmpty { throw ScopeError.noMatchers }
 
         let labelPattern =
@@ -147,8 +152,8 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
 }
 
 public enum ScopeError: Error, Equatable, LocalizedError {
-    case missingName, missingContext, missingDatasource, noMatchers, unrestricted
-    case invalidDatasource(String)
+    case missingName, missingHost, invalidPort, noMatchers, unrestricted
+    case invalidHost(String)
     case invalidLabel(String)
     case invalidValue(label: String)
     case invalidRegex(label: String)
@@ -156,12 +161,12 @@ public enum ScopeError: Error, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingName: "Give the scope a name."
-        case .missingContext: "Choose a gcx context."
-        case .missingDatasource: "Choose a data source."
+        case .missingHost: "Enter the Alertmanager host."
+        case .invalidPort: "Enter a port from 1 to 65535."
         case .noMatchers: "Add at least one matcher. A scope without matchers would query everything."
         case .unrestricted:
             "Add a matcher that narrows the data, such as namespace = payments. Negative or match-all matchers alone still select everything."
-        case .invalidDatasource(let uid): "\"\(uid)\" is not a valid data source UID."
+        case .invalidHost(let host): "\"\(host)\" is not a host name or IP address. Leave out http:// and the port."
         case .invalidLabel(let label): "\"\(label)\" is not a valid name for this backend."
         case .invalidValue(let label): "The value for \(label) contains control characters."
         case .invalidRegex(let label): "The value for \(label) is not a valid regular expression."

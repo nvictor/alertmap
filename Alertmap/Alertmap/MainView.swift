@@ -23,10 +23,10 @@ struct MainView: View {
         .task { model.start() }
     }
 
-    /// The active scope is always on screen: connection, data source, and matchers.
+    /// The active scope is always on screen: address and matchers.
     private var subtitle: String {
         guard let scope = model.selectedScope else { return "No scope" }
-        return "\(scope.context) · \(scope.datasourceName.isEmpty ? scope.datasourceUID : scope.datasourceName) · \(scope.summary)"
+        return "\(scope.address) · \(scope.summary)"
     }
 
     @ViewBuilder
@@ -42,7 +42,6 @@ struct MainView: View {
             } actions: {
                 switch blocker.action {
                 case .scopes: Button("Scopes…") { open("scopes") }
-                case .settings: Button("Settings…") { open("general") }
                 case .retry: EmptyView()
                 }
                 Button("Try Again") { model.reload() }

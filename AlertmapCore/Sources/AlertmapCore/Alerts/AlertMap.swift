@@ -6,9 +6,6 @@ public enum AppInfo {
     /// What the tiles count.
     public static let noun = "alert"
     public static let dialect = ScopeDialect.labels
-    public static let datasourceType = "alertmanager"
-    /// Grafana's own Alertmanager is not a data source, but the same proxy route reaches it.
-    public static let builtinDatasources = [GCXDatasource(uid: "grafana", name: "Grafana Alertmanager", type: "alertmanager")]
     public static let matcherHint = "namespace"
     public static let defaultRefresh = 30
 }
@@ -115,8 +112,8 @@ public struct Snapshot: Sendable {
 }
 
 public enum Loader {
-    public static func load(gcx: GCX, scope: ValidatedScope, settings: MapSettings, now: Date = Date()) async throws -> Snapshot {
-        Snapshot(alerts: try await gcx.alerts(scope), fetchedAt: now, scopeKey: scope.key)
+    public static func load(client: Alertmanager, scope: ValidatedScope, settings: MapSettings, now: Date = Date()) async throws -> Snapshot {
+        Snapshot(alerts: try await client.alerts(scope), fetchedAt: now, scopeKey: scope.key)
     }
 }
 
@@ -202,7 +199,7 @@ public enum TreeBuilder {
 /// Synthetic alerts for `--demo`, screenshots, and tests. No backend involved.
 public enum Demo {
     public static let scope = Scope(
-        name: "Demo", context: "demo", datasourceUID: "grafana", datasourceName: "Grafana Alertmanager",
+        name: "Demo",
         matchers: [Matcher(label: "cluster", value: "demo")])
 
     public static func snapshot(settings: MapSettings = MapSettings(), now: Date = Date()) -> Snapshot {

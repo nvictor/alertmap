@@ -23,27 +23,9 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
-    @State private var diagnostics: [Diagnostic] = []
-
     var body: some View {
         @Bindable var model = model
         Form {
-            Section {
-                LabeledContent("In use") {
-                    Text(model.gcxLocation ?? "Not found").foregroundStyle(model.gcxLocation == nil ? .red : .primary)
-                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                }
-                if let version = model.gcxVersion { LabeledContent("Version", value: version) }
-                LabeledContent("Location") {
-                    Text(model.gcxPath.isEmpty ? "Automatic" : model.gcxPath).lineLimit(1).truncationMode(.middle)
-                    Button("Choose…", action: chooseExecutable)
-                    if !model.gcxPath.isEmpty { Button("Automatic") { model.gcxPath = "" } }
-                }
-            } header: {
-                Text("Grafana gcx")
-            } footer: {
-                Text("\(AppInfo.name) reads through the gcx CLI and its existing logins. It never stores credentials. To sign in, run `gcx login` in Terminal.")
-            }
             Section("Refresh") {
                 Picker("Refresh every", selection: $model.refreshInterval) {
                     Text("Off").tag(0)
@@ -52,34 +34,6 @@ private struct GeneralSettings: View {
                     Text("5 minutes").tag(300)
                 }
             }
-            Section("Recent gcx Calls") {
-                if diagnostics.isEmpty { Text("None yet").foregroundStyle(.secondary) }
-                ForEach(diagnostics.suffix(8).reversed()) { entry in
-                    HStack {
-                        Image(systemName: entry.failure == nil ? "checkmark.circle" : "xmark.octagon")
-                            .foregroundStyle(entry.failure == nil ? Color.secondary : Color.red)
-                        VStack(alignment: .leading) {
-                            Text(entry.command).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                            if let failure = entry.failure { Text(failure).font(.caption).foregroundStyle(.secondary) }
-                        }
-                        Spacer()
-                        Text("\(entry.milliseconds) ms").font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                }
-            }
-        }
-        .task { diagnostics = await model.gcx.diagnostics }
-    }
-
-    private func chooseExecutable() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
-        panel.message = "Choose the gcx executable"
-        if panel.runModal() == .OK, let url = panel.url {
-            model.gcxPath = url.path
         }
     }
 }
@@ -89,8 +43,6 @@ private struct ScopeSettings: View {
     @Environment(AppModel.self) private var model
     @State private var selection: UUID?
     @State private var draft = Scope()
-    @State private var datasources: [GCXDatasource] = []
-    @State private var datasourceError: String?
     @State private var importing = false
     @State private var exporting: ScopesDocument?
     @State private var pending: (data: Data, count: Int)?
@@ -125,13 +77,12 @@ private struct ScopeSettings: View {
             } else {
                 ContentUnavailableView(
                     "No scope selected", systemImage: "scope",
-                    description: Text("A scope names a gcx context, a data source, and the matchers every query must carry."))
+                    description: Text("A scope names the Alertmanager host and port, and the matchers every query must carry."))
             }
         }
         .frame(height: 430)
         .onAppear { selection = selection ?? model.selectedScopeID ?? model.scopes.first?.id }
         .onChange(of: selection, initial: true) { load() }
-        .task(id: draft.context) { await loadDatasources() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { read($0) }
         .fileExporter(
             isPresented: Binding(get: { exporting != nil }, set: { if !$0 { exporting = nil } }),
@@ -192,30 +143,23 @@ private struct ScopeSettings: View {
         }
     }
 
+    /// Zero stands for an empty or unreadable port, which validation refuses.
+    private var port: Binding<String> {
+        Binding(get: { draft.port == 0 ? "" : String(draft.port) }, set: { draft.port = Int($0) ?? 0 })
+    }
+
     private var editor: some View {
         Form {
             Section {
                 TextField("Name", text: $draft.name, prompt: Text("Payments Production"))
-                Picker("Context", selection: $draft.context) {
-                    if !model.contexts.contains(where: { $0.name == draft.context }) {
-                        Text(draft.context.isEmpty ? "Choose…" : draft.context).tag(draft.context)
-                    }
-                    ForEach(model.contexts) { Text($0.name).tag($0.name) }
-                }
-                Picker("Data source", selection: $draft.datasourceUID) {
-                    if !datasources.contains(where: { $0.uid == draft.datasourceUID }) {
-                        Text(draft.datasourceUID.isEmpty ? "Choose…" : (draft.datasourceName.isEmpty ? draft.datasourceUID : draft.datasourceName))
-                            .tag(draft.datasourceUID)
-                    }
-                    ForEach(datasources) { Text($0.name).tag($0.uid) }
-                }
-                .onChange(of: draft.datasourceUID) {
-                    if let match = datasources.first(where: { $0.uid == draft.datasourceUID }) { draft.datasourceName = match.name }
-                }
-                if let datasourceError {
-                    TextField("Data source UID", text: $draft.datasourceUID)
-                    Text(datasourceError).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                }
+            }
+            Section {
+                TextField("Host", text: $draft.host, prompt: Text(Scope.defaultHost))
+                TextField("Port", text: port, prompt: Text(String(Scope.defaultPort)))
+            } header: {
+                Text("Alertmanager")
+            } footer: {
+                Text("The local end of a port-forward, such as `kubectl port-forward svc/alertmanager 9093`. Connects over HTTP.")
             }
             Section {
                 ForEach($draft.matchers) { $matcher in
@@ -270,9 +214,7 @@ private struct ScopeSettings: View {
     }
 
     private func add() {
-        let scope = Scope(
-            name: "New Scope", context: model.contexts.first(where: \.current)?.name ?? model.contexts.first?.name ?? "",
-            matchers: [Matcher(label: "", value: "")])
+        let scope = Scope(name: "New Scope", matchers: [Matcher(label: "", value: "")])
         model.scopes.append(scope)
         selection = scope.id
     }
@@ -281,21 +223,6 @@ private struct ScopeSettings: View {
         model.scopes.removeAll { $0.id == selection }
         if model.selectedScopeID == selection { model.selectedScopeID = nil }
         selection = model.scopes.first?.id
-    }
-
-    private func loadDatasources() async {
-        datasourceError = nil
-        guard !draft.context.isEmpty else {
-            datasources = []
-            return
-        }
-        do {
-            datasources = try await model.datasources(context: draft.context)
-        } catch {
-            datasources = AppInfo.builtinDatasources
-            datasourceError =
-                "Data sources could not be listed. \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription). You can enter a UID by hand."
-        }
     }
 }
 
