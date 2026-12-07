@@ -75,7 +75,6 @@ gcx login
 - Read-only: no silencing, acknowledgment, deletion, or rule editing.
 - Matchers are applied by Alertmanager. The app also drops any returned alert that does not satisfy the scope.
 - The app is not sandboxed, because it has to run gcx.
-- No app icon yet.
 
 ## Try it without Grafana
 
