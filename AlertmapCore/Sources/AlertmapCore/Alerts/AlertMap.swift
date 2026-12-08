@@ -34,11 +34,11 @@ public enum MapMode: String, CaseIterable, Identifiable, Codable, Sendable {
 
     public func legend(for source: AlertSource) -> Legend {
         if self == .state, source == .pagerDuty {
-            return Legend(low: "", middle: "Acknowledged", high: "Triggered", unknown: "State not reported")
+            return Legend(low: "Resolved", middle: "Acknowledged", high: "Triggered", unknown: "State not reported")
         }
         if source == .pagerDuty {
-            if self == .severity { return Legend(low: "Info", middle: "Warning", high: "Critical", unknown: "Unknown severity") }
-            if self == .duration { return Legend(low: "New", middle: "Lingering", high: "Long-running", unknown: "No start time") }
+            if self == .severity { return Legend(low: "Info", middle: "Warning", high: "Critical", unknown: "Unknown severity, or only resolved incidents") }
+            if self == .duration { return Legend(low: "New", middle: "Lingering", high: "Long-running", unknown: "No start time, or only resolved incidents") }
         }
         return switch self {
         case .severity: Legend(low: "Info", middle: "Warning", high: "Critical", unknown: "Unknown severity, or only suppressed alerts")
@@ -52,7 +52,7 @@ public enum MapMode: String, CaseIterable, Identifiable, Codable, Sendable {
         if source == .pagerDuty {
             return switch self {
             case .severity: "Color is the highest priority among open incidents, or the urgency when there is no priority. Size is the number of incidents."
-            case .state: "Color is the incident status: triggered or acknowledged. Acknowledged is not resolved. Size is the number of incidents."
+            case .state: "Color is the incident status: triggered, acknowledged, or resolved. Acknowledged is not resolved. Size is the number of incidents."
             case .duration: "Color is how long the oldest incident has been open. Size is the number of incidents."
             case .volume: "Color and size are both the number of incidents, to show where they concentrate."
             }
@@ -81,6 +81,8 @@ public struct MapSettings: Codable, Equatable, Sendable {
     public var grouping = ["namespace"]
     /// The hierarchy for PagerDuty scopes, which have services rather than namespaces. Nil until changed.
     public var pagerDutyGrouping: [String]?
+    /// How far back to include resolved PagerDuty incidents. Nil shows open incidents only.
+    public var pagerDutyResolvedHours: Int?
     /// The label that names a tile. Alerts sharing it (inside one group) form one tile.
     public var entityLabel = "alertname"
     public var severity = SeverityConfig()
@@ -93,7 +95,11 @@ public struct MapSettings: Codable, Equatable, Sendable {
     /// These settings with `grouping` set to the hierarchy for a source.
     public func resolved(for source: AlertSource) -> MapSettings {
         var resolved = self
-        if source == .pagerDuty { resolved.grouping = pagerDutyGrouping ?? ["service"] }
+        if source == .pagerDuty {
+            resolved.grouping = pagerDutyGrouping ?? ["service"]
+        } else {
+            resolved.pagerDutyResolvedHours = nil
+        }
         return resolved
     }
 
@@ -102,7 +108,7 @@ public struct MapSettings: Codable, Equatable, Sendable {
     }
 
     /// Changes here need new data. Everything in Alertmap is computed locally from the scoped alerts.
-    public var queryKey: String { "" }
+    public var queryKey: String { pagerDutyResolvedHours.map { "resolved:\($0)" } ?? "" }
 }
 
 /// Everything one scoped refresh returned.
@@ -149,7 +155,8 @@ public enum Loader {
         let alerts =
             switch scope.scope.source {
             case .alertmanager: try await client.alerts(scope)
-            case .pagerDuty: try await pagerDuty.alerts(scope)
+            case .pagerDuty:
+                try await pagerDuty.alerts(scope, resolvedSince: settings.pagerDutyResolvedHours.map { now.addingTimeInterval(-Double($0) * 3600) })
             }
         return Snapshot(alerts: alerts, fetchedAt: now, scopeKey: scope.key, source: scope.scope.source)
     }
@@ -212,10 +219,11 @@ public enum TreeBuilder {
 
     /// The color score of one tile and the words that go with it.
     public static func score(_ alerts: [Alert], _ settings: MapSettings, largest: Double, now: Date) -> (value: Double?, text: String) {
-        let live = alerts.filter { !$0.isSuppressed }
+        let live = alerts.filter { !$0.isSuppressed && $0.state != .resolved }
+        let quiet = alerts.contains(where: \.isSuppressed) ? "suppressed" : "resolved"
         switch settings.mode {
         case .severity:
-            guard !live.isEmpty else { return (nil, "suppressed") }
+            guard !live.isEmpty else { return (nil, quiet) }
             guard let top = live.compactMap(settings.severity.tier).max() else { return (nil, "unknown severity") }
             return (top.score, top.title.lowercased())
         case .state:
@@ -223,9 +231,10 @@ public enum TreeBuilder {
             if alerts.contains(where: { $0.state == .acknowledged }) { return (0.5, "acknowledged") }
             if alerts.contains(where: { $0.state == .unprocessed }) { return (0.5, "unprocessed") }
             if alerts.contains(where: \.isSuppressed) { return (0, "suppressed") }
+            if alerts.contains(where: { $0.state == .resolved }) { return (0, "resolved") }
             return (nil, "unknown state")
         case .duration:
-            guard !live.isEmpty else { return (nil, "suppressed") }
+            guard !live.isEmpty else { return (nil, quiet) }
             guard let oldest = live.compactMap(\.startsAt).min() else { return (nil, "no start time") }
             let age = now.timeIntervalSince(oldest)
             return (Score.scaled(age / 3600, middle: settings.lingeringHours, top: settings.longRunningHours), "firing for \(Format.age(age))")

@@ -80,6 +80,50 @@ private func valid(_ matchers: [Matcher] = [Matcher(label: "team_id", value: "PT
         #expect(transport.headers.first?["Authorization"] == "Token token=k")
     }
 
+    @Test func resolvedIncidentsAreBoundedByResolutionTime() async throws {
+        let day = now.addingTimeInterval(-24 * 3600)
+        let recent = try await mock.alerts(valid(), resolvedSince: day)
+        #expect(recent.count == 20)
+        // Opened months ago, resolved today.
+        #expect(recent.contains { $0.name == "Certificate rotation overdue" && $0.state == .resolved })
+        let batch = try valid([Matcher(label: "service_id", value: "PBATCH")])
+        #expect(try await mock.alerts(batch, resolvedSince: day).count == 2)
+        #expect(try await mock.alerts(batch, resolvedSince: now.addingTimeInterval(-168 * 3600)).count == 3)
+    }
+
+    @Test func resolvedPagingStopsAtTheCutoff() async throws {
+        let transport = MockTransport { url in
+            guard url.absoluteString.contains("resolved") else { return (Data(#"{"incidents":[],"more":false}"#.utf8), 200) }
+            let old = #"{"id":"A","title":"t","status":"resolved","resolved_at":"2000-01-01T00:00:00Z"}"#
+            return (Data(#"{"incidents":[\#(old)],"more":true}"#.utf8), 200)
+        }
+        let client = PagerDuty(transport: transport, apiKey: { "k" })
+        #expect(try await client.alerts(valid(), resolvedSince: now).isEmpty)
+        #expect(transport.requests.count == 2)
+        #expect(transport.requests[1].query()?.contains("sort_by=resolved_at:desc") == true)
+    }
+
+    @Test func resolvedIncidentsNeverColorATileAsOpen() {
+        let resolved = [Alert(fingerprint: "A", labels: ["severity": "P1"], startsAt: now, state: .resolved)]
+        var settings = MapSettings()
+        for mode in [MapMode.severity, .duration] {
+            settings.mode = mode
+            #expect(TreeBuilder.score(resolved, settings, largest: 1, now: now) == (nil, "resolved"))
+        }
+        settings.mode = .state
+        #expect(TreeBuilder.score(resolved, settings, largest: 1, now: now) == (0, "resolved"))
+    }
+
+    @Test func resolvedWindowIsOptionalInSavedSettings() throws {
+        var settings = MapSettings()
+        let saved = try JSONEncoder().encode(settings)
+        #expect(String(decoding: saved, as: UTF8.self).contains("pagerDutyResolvedHours") == false)
+        #expect(try JSONDecoder().decode(MapSettings.self, from: saved).pagerDutyResolvedHours == nil)
+        settings.pagerDutyResolvedHours = 24
+        #expect(settings.resolved(for: .pagerDuty).queryKey == "resolved:24")
+        #expect(settings.resolved(for: .alertmanager).queryKey == "")
+    }
+
     @Test func failuresAreErrorsNotAnEmptyMap() async throws {
         func failure(_ transport: MockTransport, key: String? = "k") async -> PagerDutyError? {
             do {

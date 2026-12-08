@@ -29,6 +29,7 @@ public struct MockPagerDuty: HTTPTransport {
     private struct Row {
         let title: String, service: Service, urgency: String, priority: String?, status: String
         let count: Int, hours: Double
+        var resolvedHours: Double? = nil
     }
 
     private static let rows = [
@@ -38,6 +39,9 @@ public struct MockPagerDuty: HTTPTransport {
         Row(title: "Cart latency above SLO", service: checkout, urgency: "high", priority: nil, status: "triggered", count: 7, hours: 1.5),
         Row(title: "Synthetic checkout failed", service: checkout, urgency: "low", priority: "P4", status: "acknowledged", count: 4, hours: 26),
         Row(title: "Nightly export did not finish", service: batch, urgency: "low", priority: "P3", status: "triggered", count: 2, hours: 9),
+        Row(title: "Ledger disk pressure", service: payments, urgency: "high", priority: "P1", status: "resolved", count: 2, hours: 5, resolvedHours: 2),
+        Row(title: "Certificate rotation overdue", service: checkout, urgency: "low", priority: nil, status: "resolved", count: 1, hours: 2000, resolvedHours: 3),
+        Row(title: "Export queue backlog", service: batch, urgency: "low", priority: "P3", status: "resolved", count: 1, hours: 100, resolvedHours: 72),
     ]
 
     private func incidents() -> [(service: Service, urgency: String, status: String, json: [String: Any])] {
@@ -56,6 +60,7 @@ public struct MockPagerDuty: HTTPTransport {
                     "teams": [["id": row.service.teamID, "summary": row.service.team]],
                     "escalation_policy": ["summary": "\(row.service.team) on-call"],
                 ]
+                json["resolved_at"] = row.resolvedHours.map { date.string(from: now().addingTimeInterval(-$0 * 3600 - Double(index) * 240)) }
                 json["priority"] = row.priority.map { ["summary": $0] }
                 return (row.service, row.urgency, row.status, json)
             }
@@ -76,9 +81,13 @@ public struct MockPagerDuty: HTTPTransport {
             let wanted = values(name)
             return wanted.isEmpty || wanted.contains(value)
         }
-        let matching = incidents().filter {
+        var matching = incidents().filter {
             allows("statuses[]", $0.status) && allows("service_ids[]", $0.service.id)
                 && allows("team_ids[]", $0.service.teamID) && allows("urgencies[]", $0.urgency)
+        }
+        if values("sort_by") == ["resolved_at:desc"] {
+            // RFC 3339 in one time zone sorts as text.
+            matching.sort { ($0.json["resolved_at"] as? String ?? "") > ($1.json["resolved_at"] as? String ?? "") }
         }
         let limit = min(100, values("limit").first.flatMap(Int.init) ?? 25)
         let offset = values("offset").first.flatMap(Int.init) ?? 0

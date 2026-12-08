@@ -10,14 +10,31 @@ enum AppText {
         case .alertmanager:
             "Alertmanager reports no alerts for this scope. That is not proof the environment is healthy: alerts may be missing, misrouted, or labeled differently."
         case .pagerDuty:
-            "PagerDuty reports no open incidents for this scope. That is not proof the environment is healthy: check the service and team IDs."
+            "PagerDuty reports no incidents to show for this scope. That is not proof the environment is healthy: check the service and team IDs."
         }
     }
 }
 
-/// Alertmap has no time window: it only shows what is open now.
+/// The only time window: how far back resolved PagerDuty incidents are included.
 struct ToolbarExtras: View {
-    var body: some View { EmptyView() }
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        if model.source == .pagerDuty {
+            Menu {
+                Picker("Incidents", selection: $model.settings.pagerDutyResolvedHours) {
+                    Text("Open only").tag(Int?.none)
+                    Text("Open and resolved in the last 24 hours").tag(Int?.some(24))
+                    Text("Open and resolved in the last 7 days").tag(Int?.some(168))
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label("Include Resolved", systemImage: model.settings.pagerDutyResolvedHours == nil ? "checkmark.circle" : "checkmark.circle.fill")
+            }
+            .help("Include resolved incidents")
+        }
+    }
 }
 
 struct MappingSettings: View {
@@ -75,6 +92,7 @@ struct EntityDetail: View {
                     if model.source == .pagerDuty {
                         LabeledContent("Triggered", value: "\(group.alerts.filter { $0.state == .active }.count)")
                         LabeledContent("Acknowledged", value: "\(group.alerts.filter { $0.state == .acknowledged }.count)")
+                        LabeledContent("Resolved", value: "\(group.alerts.filter { $0.state == .resolved }.count)")
                     } else {
                         LabeledContent("Active", value: "\(group.alerts.filter { $0.state == .active }.count)")
                         LabeledContent("Suppressed", value: "\(group.alerts.filter(\.isSuppressed).count)")
@@ -108,6 +126,9 @@ private struct AlertRow: View {
             if let starts = item.startsAt {
                 LabeledContent("Started", value: starts.formatted(date: .abbreviated, time: .standard))
             }
+            if item.state == .resolved, let ends = item.endsAt {
+                LabeledContent("Resolved", value: ends.formatted(date: .abbreviated, time: .standard))
+            }
             if !item.receivers.isEmpty { LabeledContent("Receivers", value: item.receivers.joined(separator: ", ")) }
             if item.isSuppressed {
                 // Suppression is an Alertmanager state. The alert is still firing.
@@ -122,7 +143,7 @@ private struct AlertRow: View {
             KeyValueList(pairs: item.labels.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
         } label: {
             HStack(spacing: 8) {
-                Circle().fill(model.palette.fill(item.isSuppressed ? nil : tier?.score)).frame(width: 9, height: 9)
+                Circle().fill(model.palette.fill(item.isSuppressed || item.state == .resolved ? nil : tier?.score)).frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).lineLimit(1).truncationMode(.middle)
                     Text(subtitle(tier)).font(.caption).foregroundStyle(.secondary)
@@ -140,7 +161,13 @@ private struct AlertRow: View {
     private func subtitle(_ tier: SeverityConfig.Tier?) -> String {
         let state = model.source == .pagerDuty && item.state == .active ? "Triggered" : item.state.title
         var parts = [tier?.title ?? "Unknown severity", state]
-        if let starts = item.startsAt { parts.append("for \(Format.age(now.timeIntervalSince(starts)))") }
+        if let starts = item.startsAt {
+            if item.state == .resolved {
+                if let ends = item.endsAt { parts.append("lasted \(Format.age(ends.timeIntervalSince(starts)))") }
+            } else {
+                parts.append("for \(Format.age(now.timeIntervalSince(starts)))")
+            }
+        }
         return parts.joined(separator: " · ")
     }
 }

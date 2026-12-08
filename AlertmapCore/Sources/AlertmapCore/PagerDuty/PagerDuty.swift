@@ -20,7 +20,7 @@ extension PagerDutyError: LocalizedError {
         case .unauthorized: "PagerDuty refused the API key"
         case .rateLimited: "PagerDuty rate limit exceeded"
         case .rejected(let status, _): "PagerDuty answered with HTTP \(status)"
-        case .tooMany: "Too many open incidents"
+        case .tooMany: "Too many incidents"
         case .malformed: "The response is not from PagerDuty"
         }
     }
@@ -33,12 +33,12 @@ extension PagerDutyError: LocalizedError {
         case .unauthorized(let status): "HTTP \(status). Check the API key in Settings → Scopes."
         case .rateLimited: "Wait a minute, or refresh less often."
         case .rejected(_, let detail), .malformed(let detail): detail
-        case .tooMany(let limit): "More than \(limit) incidents match. Narrow the scope."
+        case .tooMany(let limit): "More than \(limit) incidents match. Narrow the scope, or shorten the resolved window."
         }
     }
 }
 
-/// Reads open incidents from the PagerDuty REST API v2. Only ever sends GET.
+/// Reads open, and optionally recently resolved, incidents from the PagerDuty REST API v2. Only ever sends GET.
 public struct PagerDuty: Sendable {
     public static let host = "api.pagerduty.com"
     static let pageSize = 100
@@ -61,11 +61,13 @@ public struct PagerDuty: Sendable {
     }
 
     /// Every scope matcher becomes a query parameter, so PagerDuty does the filtering.
-    static func incidentsURL(_ scope: ValidatedScope, offset: Int) -> URL {
+    static func incidentsURL(_ scope: ValidatedScope, offset: Int, resolved: Bool = false) -> URL {
         var components = URLComponents(string: "https://\(host)/incidents")!
         // `date_range=all` keeps incidents opened more than a month ago, which the default window drops.
-        var query = [
-            URLQueryItem(name: "statuses[]", value: "triggered"), URLQueryItem(name: "statuses[]", value: "acknowledged"),
+        var query = (resolved ? ["resolved"] : ["triggered", "acknowledged"]).map { URLQueryItem(name: "statuses[]", value: $0) }
+        // Newest first, so reading can stop at the cutoff. `since` is not documented to filter on the resolution time.
+        if resolved { query.append(URLQueryItem(name: "sort_by", value: "resolved_at:desc")) }
+        query += [
             URLQueryItem(name: "date_range", value: "all"), URLQueryItem(name: "limit", value: String(pageSize)),
             URLQueryItem(name: "offset", value: String(offset)),
         ]
@@ -77,24 +79,42 @@ public struct PagerDuty: Sendable {
         return components.url!
     }
 
-    public func alerts(_ scope: ValidatedScope) async throws -> [Alert] {
+    /// Open incidents of any age, plus those resolved at or after `resolvedSince` when it is set.
+    public func alerts(_ scope: ValidatedScope, resolvedSince: Date? = nil) async throws -> [Alert] {
         // A scope validated for another backend carries matchers PagerDuty would not apply.
         precondition(scope.dialect == .pagerDuty)
         guard let key = apiKey(), !key.isEmpty else { throw PagerDutyError.missingKey }
         let headers = ["Authorization": "Token token=\(key)", "Accept": "application/vnd.pagerduty+json;version=2"]
-        var alerts: [Alert] = []
+        let open = try await incidents(scope, headers: headers)
+        let resolved = if let resolvedSince { try await incidents(scope, headers: headers, resolvedSince: resolvedSince) } else { [Incident]() }
+        // An incident can move between pages, or be resolved between the two reads. The resolved copy is newer.
+        var seen = Set(resolved.map(\.id))
+        let stillOpen = open.filter { seen.insert($0.id).inserted }
+        seen = []
+        return (stillOpen + resolved.filter { seen.insert($0.id).inserted }).map(\.alert)
+    }
+
+    private func incidents(_ scope: ValidatedScope, headers: [String: String], resolvedSince: Date? = nil) async throws -> [Incident] {
+        var incidents: [Incident] = []
         var offset = 0
         while true {
-            let page = try await page(Self.incidentsURL(scope, offset: offset), headers: headers)
-            alerts += page.incidents.map(\.alert)
-            guard page.more else { break }
+            let page = try await page(Self.incidentsURL(scope, offset: offset, resolved: resolvedSince != nil), headers: headers)
+            if let resolvedSince {
+                for incident in page.incidents {
+                    guard let resolvedAt = Alert.date(incident.resolved_at) else {
+                        throw PagerDutyError.malformed("Resolved incident \(incident.id) has no resolution time.")
+                    }
+                    guard resolvedAt >= resolvedSince else { return incidents }
+                    incidents.append(incident)
+                }
+            } else {
+                incidents += page.incidents
+            }
+            guard page.more else { return incidents }
             offset += Self.pageSize
             // A truncated map would look calmer than reality, so refuse instead.
             guard offset < Self.maxIncidents else { throw PagerDutyError.tooMany(limit: Self.maxIncidents) }
         }
-        // An incident can move between pages while they are being read.
-        var seen = Set<String>()
-        return alerts.filter { seen.insert($0.fingerprint).inserted }
     }
 
     private struct Page: Decodable {
@@ -160,6 +180,7 @@ struct Incident: Decodable {
     var incident_number: Int?
     var created_at: String?
     var updated_at: String?
+    var resolved_at: String?
     var html_url: String?
     var priority: Reference?
     var service: Reference?
@@ -181,10 +202,12 @@ struct Incident: Decodable {
             switch status {
             case "triggered": .active
             case "acknowledged": .acknowledged
+            case "resolved": .resolved
             default: .unknown
             }
         return Alert(
             fingerprint: id, labels: labels, annotations: annotations, startsAt: Alert.date(created_at),
+            endsAt: state == .resolved ? Alert.date(resolved_at) : nil,
             updatedAt: Alert.date(updated_at), generatorURL: html_url, state: state)
     }
 }

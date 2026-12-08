@@ -109,7 +109,7 @@ final class AppModel {
     var source: AlertSource { selectedScope?.source ?? .alertmanager }
     /// The settings the map is built with: grouping depends on the source of the scope.
     var mapSettings: MapSettings { settings.resolved(for: source) }
-    private var currentKey: String? { selectedScope.map { $0.key + "\u{1D}" + settings.queryKey } }
+    private var currentKey: String? { selectedScope.map { $0.key + "\u{1D}" + mapSettings.queryKey } }
 
     // MARK: Loading
 

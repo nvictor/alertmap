@@ -27,6 +27,8 @@ Requires macOS 15.5 or later and Apple Silicon.
 2. Save a read-only REST API key.
 3. Add at least one `service_id` or `team_id` matcher.
 
+Only open incidents are shown. To add those resolved in the last 24 hours or 7 days, use **Include Resolved** in the toolbar. Resolved incidents count toward tile size but do not raise severity or duration.
+
 To try it without an account, run with a built-in mock. Your saved scopes are not touched.
 
 ```bash

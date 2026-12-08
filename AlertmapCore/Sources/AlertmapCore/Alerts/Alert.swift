@@ -1,6 +1,6 @@
 import Foundation
 
-/// One alert instance from Alertmanager, or one open PagerDuty incident. Not an alert rule.
+/// One alert instance from Alertmanager, or one PagerDuty incident. Not an alert rule.
 public struct Alert: Decodable, Sendable, Hashable, Identifiable {
     public enum State: String, Sendable, Hashable {
         /// Firing and notifying.
@@ -9,6 +9,8 @@ public struct Alert: Decodable, Sendable, Hashable, Identifiable {
         case suppressed
         /// A PagerDuty incident someone has taken. Still open.
         case acknowledged
+        /// A closed PagerDuty incident, shown only on request.
+        case resolved
         /// Received, not yet routed.
         case unprocessed
         case unknown
@@ -18,6 +20,7 @@ public struct Alert: Decodable, Sendable, Hashable, Identifiable {
             case .active: "Active"
             case .suppressed: "Suppressed"
             case .acknowledged: "Acknowledged"
+            case .resolved: "Resolved"
             case .unprocessed: "Unprocessed"
             case .unknown: "Unknown state"
             }
