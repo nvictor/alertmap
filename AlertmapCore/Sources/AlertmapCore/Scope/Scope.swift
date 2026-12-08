@@ -47,9 +47,22 @@ public enum ScopeDialect: Sendable {
     case labels
     /// TraceQL attributes such as `resource.k8s.namespace.name`.
     case traceQL
+    /// The fields in `PagerDutyField`, equality only.
+    case pagerDuty
 }
 
-/// A named, reusable restriction: where Alertmanager is, and which subset of its alerts.
+/// Where a scope's alerts come from.
+public enum AlertSource: String, Codable, CaseIterable, Sendable, Identifiable {
+    case alertmanager
+    case pagerDuty = "pagerduty"
+
+    public var id: String { rawValue }
+    public var title: String { self == .alertmanager ? "Alertmanager" : "PagerDuty" }
+    /// What the tiles count.
+    public var noun: String { self == .alertmanager ? AppInfo.noun : "incident" }
+}
+
+/// A named, reusable restriction: where the alerts come from, and which subset of them.
 public struct Scope: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
     public var name: String
@@ -57,22 +70,25 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
     public var host: String
     public var port: Int
     public var matchers: [Matcher]
+    /// `host` and `port` only apply to Alertmanager. PagerDuty has one fixed address.
+    public var source: AlertSource
 
     public static let defaultHost = "localhost"
     public static let defaultPort = 9093
 
     public init(
         id: UUID = UUID(), name: String = "", host: String = Scope.defaultHost, port: Int = Scope.defaultPort,
-        matchers: [Matcher] = []
+        source: AlertSource = .alertmanager, matchers: [Matcher] = []
     ) {
         self.id = id
         self.name = name
         self.host = host
         self.port = port
+        self.source = source
         self.matchers = matchers
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, host, port, matchers }
+    enum CodingKeys: String, CodingKey { case id, name, host, port, source, matchers }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -81,12 +97,14 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
         // Scopes saved before 0.2.0 have no address. They keep their matchers and get the default one.
         host = try container.decodeIfPresent(String.self, forKey: .host) ?? Self.defaultHost
         port = try container.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort
+        source = try container.decodeIfPresent(AlertSource.self, forKey: .source) ?? .alertmanager
         matchers = try container.decode([Matcher].self, forKey: .matchers)
     }
 
     /// `host:port`, with an IPv6 host in brackets.
     public var address: String {
-        host.contains(":") && !host.hasPrefix("[") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        if source == .pagerDuty { return PagerDuty.host }
+        return host.contains(":") && !host.hasPrefix("[") ? "[\(host)]:\(port)" : "\(host):\(port)"
     }
 
     /// Identifies the data a scope selects. Cached data is only reused under the same key.
@@ -103,6 +121,7 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
     /// The only way to get a scope that queries accept.
     public func validated(for dialect: ScopeDialect) throws -> ValidatedScope {
         if name.trimmingCharacters(in: .whitespaces).isEmpty { throw ScopeError.missingName }
+        if source == .pagerDuty { return try validatedForPagerDuty() }
         if host.isEmpty { throw ScopeError.missingHost }
         // A host name, an IPv4 address, or an IPv6 address. No scheme, port, or path.
         guard host.range(of: "^([A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:.]+\\]|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$", options: .regularExpression) != nil else {
@@ -115,6 +134,7 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
             switch dialect {
             case .labels: "^[A-Za-z_][A-Za-z0-9_]*$"
             case .traceQL: "^(resource|span)\\.[A-Za-z_][A-Za-z0-9_.-]*$"
+            case .pagerDuty: "^(service_id|team_id|urgency)$"
             }
         for matcher in matchers {
             guard matcher.label.range(of: labelPattern, options: .regularExpression) != nil else {
@@ -132,6 +152,22 @@ public struct Scope: Codable, Hashable, Sendable, Identifiable {
         // At least one matcher must actually narrow the data. `x!="a"` or `x=~".*"` alone still match everything.
         guard matchers.contains(where: Self.restricts) else { throw ScopeError.unrestricted }
         return ValidatedScope(scope: self, dialect: dialect)
+    }
+
+    /// Matchers on the same field widen the selection, matchers on different fields narrow it.
+    private func validatedForPagerDuty() throws -> ValidatedScope {
+        if matchers.isEmpty { throw ScopeError.noMatchers }
+        for matcher in matchers {
+            guard let field = PagerDutyField(rawValue: matcher.label) else { throw ScopeError.invalidLabel(matcher.label) }
+            guard matcher.op == .equal else { throw ScopeError.unsupportedOperator(label: matcher.label) }
+            let pattern = field == .urgency ? "^(high|low)$" : "^[A-Za-z0-9]+$"
+            guard matcher.value.range(of: pattern, options: .regularExpression) != nil else {
+                throw ScopeError.invalidValue(label: matcher.label)
+            }
+        }
+        // Urgency alone would select the whole account.
+        guard matchers.contains(where: { $0.label != PagerDutyField.urgency.rawValue }) else { throw ScopeError.unrestricted }
+        return ValidatedScope(scope: self, dialect: .pagerDuty)
     }
 
     static func restricts(_ matcher: Matcher) -> Bool {
@@ -157,6 +193,7 @@ public enum ScopeError: Error, Equatable, LocalizedError {
     case invalidLabel(String)
     case invalidValue(label: String)
     case invalidRegex(label: String)
+    case unsupportedOperator(label: String)
 
     public var errorDescription: String? {
         switch self {
@@ -165,10 +202,11 @@ public enum ScopeError: Error, Equatable, LocalizedError {
         case .invalidPort: "Enter a port from 1 to 65535."
         case .noMatchers: "Add at least one matcher. A scope without matchers would query everything."
         case .unrestricted:
-            "Add a matcher that narrows the data, such as namespace = payments. Negative or match-all matchers alone still select everything."
+            "Add a matcher that narrows the data, such as namespace = payments, or service_id for PagerDuty. Negative, match-all, or urgency matchers alone are too broad."
         case .invalidHost(let host): "\"\(host)\" is not a host name or IP address. Leave out http:// and the port."
         case .invalidLabel(let label): "\"\(label)\" is not a valid name for this backend."
-        case .invalidValue(let label): "The value for \(label) contains control characters."
+        case .invalidValue(let label): "The value for \(label) is not allowed."
+        case .unsupportedOperator(let label): "PagerDuty only supports = for \(label)."
         case .invalidRegex(let label): "The value for \(label) is not a valid regular expression."
         }
     }

@@ -63,7 +63,7 @@ All fields are required. Field names are case-sensitive.
 
 ## Scope fields
 
-Every scope field is required except `host` and `port`.
+Every scope field is required except `host`, `port`, and `source`.
 
 | Field | JSON type | Accepted values |
 | --- | --- | --- |
@@ -71,6 +71,7 @@ Every scope field is required except `host` and `port`.
 | `name` | String | Shown in the scope menu. Must not be blank. |
 | `host` | String | Optional. A host name or IP address, without `http://`, port, or path. Defaults to `localhost`. |
 | `port` | Integer | Optional. 1 to 65535. Defaults to `9093`. |
+| `source` | String | Optional. `"alertmanager"` (default) or `"pagerduty"`. PagerDuty ignores `host` and `port`. |
 | `matchers` | Array of matcher objects | At least one. All of them are sent with every query. |
 
 ## Matcher fields
@@ -82,6 +83,8 @@ Every scope field is required except `host` and `port`.
 | `value` | String | The value or regular expression. No control characters. |
 
 At least one matcher must narrow the data: an `=` with a value, or an `=~` that does not match everything. `!=` and `!~` alone are refused, and so is `=~ ".*"`.
+
+For `"pagerduty"` scopes, `label` is `service_id`, `team_id`, or `urgency` (`high` or `low`), `operator` is `"="`, and at least one `service_id` or `team_id` is required. Values of the same label add up.
 
 The file contains scope definitions only. It does not contain credentials, query results, or mapping settings. Unknown fields are ignored and are not retained when scopes are saved or exported.
 

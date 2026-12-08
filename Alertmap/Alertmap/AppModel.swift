@@ -30,20 +30,23 @@ final class AppModel {
         didSet {
             guard settings != oldValue else { return }
             defaults.set(try? JSONEncoder().encode(settings), forKey: "mapSettings")
-            if settings.grouping != oldValue.grouping { zoomID = nil }
+            if settings.grouping != oldValue.grouping || settings.pagerDutyGrouping != oldValue.pagerDutyGrouping { zoomID = nil }
             if !dataChanged() { rebuild() }
         }
     }
     var scopes: [Scope] {
         didSet {
             guard scopes != oldValue, !demo else { return }
-            do { try store.save(scopes) } catch { refreshError = "Scopes could not be saved: \(error.localizedDescription)" }
+            // Mock scopes live in memory, so the saved ones are left alone.
+            if !mockPagerDuty {
+                do { try store.save(scopes) } catch { refreshError = "Scopes could not be saved: \(error.localizedDescription)" }
+            }
             dataChanged()
         }
     }
     var selectedScopeID: UUID? {
         didSet {
-            defaults.set(selectedScopeID?.uuidString, forKey: "selectedScope")
+            if !mockPagerDuty { defaults.set(selectedScopeID?.uuidString, forKey: "selectedScope") }
             dataChanged()
         }
     }
@@ -63,6 +66,9 @@ final class AppModel {
 
     private let client = Alertmanager()
     let demo = ProcessInfo.processInfo.arguments.contains("--demo")
+    /// Answers PagerDuty requests locally, for use without an account.
+    let mockPagerDuty = ProcessInfo.processInfo.arguments.contains("--mock-pagerduty")
+    private let pagerDuty: PagerDuty
     private let store = ScopeStore(appName: AppInfo.name)
     private let defaults = UserDefaults.standard
     private var loop: Task<Void, Never>?
@@ -71,6 +77,9 @@ final class AppModel {
     private var dataKey: String?
 
     init() {
+        pagerDuty =
+            ProcessInfo.processInfo.arguments.contains("--mock-pagerduty")
+            ? PagerDuty(transport: MockPagerDuty(), apiKey: { "mock" }) : PagerDuty()
         refreshInterval = defaults.object(forKey: "refreshInterval") as? Int ?? AppInfo.defaultRefresh
         paletteID = defaults.string(forKey: "palette") ?? Palette.classic.id
         showInspector = defaults.object(forKey: "showInspector") as? Bool ?? true
@@ -78,6 +87,9 @@ final class AppModel {
         if demo {
             scopes = [Demo.scope]
             selectedScopeID = Demo.scope.id
+        } else if mockPagerDuty {
+            scopes = MockPagerDuty.scopes
+            selectedScopeID = MockPagerDuty.scopes.first?.id
         } else {
             scopes = store.load()
             selectedScopeID = defaults.string(forKey: "selectedScope").flatMap(UUID.init)
@@ -94,6 +106,9 @@ final class AppModel {
     var zoomNode: TreeNode { zoomID.flatMap(tree.find) ?? tree }
     var breadcrumb: [TreeNode] { tree.path(to: zoomNode.id) ?? [tree] }
     var notes: [String] { snapshot?.notes(settings) ?? [] }
+    var source: AlertSource { selectedScope?.source ?? .alertmanager }
+    /// The settings the map is built with: grouping depends on the source of the scope.
+    var mapSettings: MapSettings { settings.resolved(for: source) }
     private var currentKey: String? { selectedScope.map { $0.key + "\u{1D}" + settings.queryKey } }
 
     // MARK: Loading
@@ -123,7 +138,8 @@ final class AppModel {
     func checkScopes(_ data: Data) throws -> [Scope] { try store.decode(data, dialect: AppInfo.dialect) }
 
     func importScopes(_ data: Data) throws {
-        scopes = try store.replace(with: data, dialect: AppInfo.dialect)
+        let imported = try store.decode(data, dialect: AppInfo.dialect)
+        scopes = mockPagerDuty ? imported : try store.replace(with: data, dialect: AppInfo.dialect)
         if selectedScope == nil { selectedScopeID = nil }
     }
 
@@ -160,7 +176,7 @@ final class AppModel {
                 phase = .blocked(
                     Blocker(
                         title: scopes.isEmpty ? "Create a scope" : "Choose a scope",
-                        detail: "\(AppInfo.name) reads Alertmanager inside a named scope: the host and port to connect to, and matchers that narrow the data. Nothing is fetched until one is selected.",
+                        detail: "\(AppInfo.name) reads Alertmanager or PagerDuty inside a named scope: the source, and matchers that narrow the data. Nothing is fetched until one is selected.",
                         symbol: "scope", action: .scopes))
                 return
             }
@@ -172,7 +188,7 @@ final class AppModel {
                     Blocker(title: "\"\(scope.name)\" is not a usable scope", detail: error.localizedDescription, symbol: "scope", action: .scopes))
                 return
             }
-            let fresh = try await Loader.load(client: client, scope: valid, settings: settings)
+            let fresh = try await Loader.load(client: client, pagerDuty: pagerDuty, scope: valid, settings: settings)
             // A scope switch may have started a newer refresh while this one was in flight.
             guard current == generation, !Task.isCancelled else { return }
             show(fresh)
@@ -206,12 +222,18 @@ final class AppModel {
             tree = TreeNode.empty(selectedScope?.name ?? AppInfo.name)
             return
         }
-        tree = TreeBuilder.build(snapshot, settings: settings, name: selectedScope?.name ?? AppInfo.name)
+        tree = TreeBuilder.build(snapshot, settings: mapSettings, name: selectedScope?.name ?? AppInfo.name)
     }
 
     static func describe(_ error: Error) -> Blocker {
         let title = (error as? LocalizedError)?.errorDescription ?? "The data could not be loaded"
         let detail = (error as? LocalizedError)?.recoverySuggestion ?? error.localizedDescription
+        switch error as? PagerDutyError {
+        case .missingKey, .unauthorized:
+            return Blocker(title: title, detail: detail, symbol: "key", action: .scopes)
+        default:
+            break
+        }
         switch error as? AlertmanagerError {
         case .unreachable, .timedOut:
             return Blocker(title: title, detail: detail, symbol: "wifi.exclamationmark", action: .scopes)
@@ -242,10 +264,12 @@ final class AppModel {
 
     /// Adds or removes a grouping label. New labels go to the innermost level.
     func toggleGrouping(_ label: String) {
-        if let index = settings.grouping.firstIndex(of: label) {
-            settings.grouping.remove(at: index)
+        var grouping = mapSettings.grouping
+        if let index = grouping.firstIndex(of: label) {
+            grouping.remove(at: index)
         } else {
-            settings.grouping.append(label)
+            grouping.append(label)
         }
+        settings.setGrouping(grouping, for: source)
     }
 }

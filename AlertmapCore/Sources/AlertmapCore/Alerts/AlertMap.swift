@@ -2,7 +2,7 @@ import Foundation
 
 public enum AppInfo {
     public static let name = "Alertmap"
-    public static let tagline = "Alertmanager alerts at a glance"
+    public static let tagline = "Alerts at a glance"
     /// What the tiles count.
     public static let noun = "alert"
     public static let dialect = ScopeDialect.labels
@@ -32,8 +32,15 @@ public enum MapMode: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    public var legend: Legend {
-        switch self {
+    public func legend(for source: AlertSource) -> Legend {
+        if self == .state, source == .pagerDuty {
+            return Legend(low: "", middle: "Acknowledged", high: "Triggered", unknown: "State not reported")
+        }
+        if source == .pagerDuty {
+            if self == .severity { return Legend(low: "Info", middle: "Warning", high: "Critical", unknown: "Unknown severity") }
+            if self == .duration { return Legend(low: "New", middle: "Lingering", high: "Long-running", unknown: "No start time") }
+        }
+        return switch self {
         case .severity: Legend(low: "Info", middle: "Warning", high: "Critical", unknown: "Unknown severity, or only suppressed alerts")
         case .state: Legend(low: "Suppressed", middle: "Unprocessed", high: "Active", unknown: "State not reported")
         case .duration: Legend(low: "New", middle: "Lingering", high: "Long-running", unknown: "No start time, or only suppressed alerts")
@@ -41,8 +48,16 @@ public enum MapMode: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    public var explanation: String {
-        switch self {
+    public func explanation(for source: AlertSource) -> String {
+        if source == .pagerDuty {
+            return switch self {
+            case .severity: "Color is the highest priority among open incidents, or the urgency when there is no priority. Size is the number of incidents."
+            case .state: "Color is the incident status: triggered or acknowledged. Acknowledged is not resolved. Size is the number of incidents."
+            case .duration: "Color is how long the oldest incident has been open. Size is the number of incidents."
+            case .volume: "Color and size are both the number of incidents, to show where they concentrate."
+            }
+        }
+        return switch self {
         case .severity: "Color is the highest severity among alerts that are not suppressed. Size is the number of alert instances."
         case .state: "Color is the Alertmanager state: active, unprocessed, or suppressed. Suppressed is not resolved. Size is the number of alert instances."
         case .duration: "Color is how long the oldest unsuppressed alert has been firing. Size is the number of alert instances."
@@ -64,6 +79,8 @@ public struct MapSettings: Codable, Equatable, Sendable {
     public var mode = MapMode.severity
     /// Labels that form the hierarchy, outermost first. `receiver` is a pseudo-label.
     public var grouping = ["namespace"]
+    /// The hierarchy for PagerDuty scopes, which have services rather than namespaces. Nil until changed.
+    public var pagerDutyGrouping: [String]?
     /// The label that names a tile. Alerts sharing it (inside one group) form one tile.
     public var entityLabel = "alertname"
     public var severity = SeverityConfig()
@@ -72,6 +89,17 @@ public struct MapSettings: Codable, Equatable, Sendable {
     public var longRunningHours = 24.0
 
     public init() {}
+
+    /// These settings with `grouping` set to the hierarchy for a source.
+    public func resolved(for source: AlertSource) -> MapSettings {
+        var resolved = self
+        if source == .pagerDuty { resolved.grouping = pagerDutyGrouping ?? ["service"] }
+        return resolved
+    }
+
+    public mutating func setGrouping(_ labels: [String], for source: AlertSource) {
+        if source == .pagerDuty { pagerDutyGrouping = labels } else { grouping = labels }
+    }
 
     /// Changes here need new data. Everything in Alertmap is computed locally from the scoped alerts.
     public var queryKey: String { "" }
@@ -84,7 +112,10 @@ public struct Snapshot: Sendable {
     /// The scope the data belongs to. Data is never shown under another key.
     public let scopeKey: String
 
-    public init(alerts: [Alert], fetchedAt: Date, scopeKey: String) {
+    public let source: AlertSource
+
+    public init(alerts: [Alert], fetchedAt: Date, scopeKey: String, source: AlertSource = .alertmanager) {
+        self.source = source
         self.alerts = alerts
         self.fetchedAt = fetchedAt
         self.scopeKey = scopeKey
@@ -105,15 +136,22 @@ public struct Snapshot: Sendable {
         let unknown = alerts.filter { settings.severity.tier($0) == nil }.count
         var notes: [String] = []
         if unknown > 0 {
-            notes.append("\(Format.count(unknown, "alert")) without a recognized \(settings.severity.label) label. Shown as unknown, not as fine.")
+            notes.append("\(Format.count(unknown, source.noun)) without a recognized \(settings.severity.label) label. Shown as unknown, not as fine.")
         }
         return notes
     }
 }
 
 public enum Loader {
-    public static func load(client: Alertmanager, scope: ValidatedScope, settings: MapSettings, now: Date = Date()) async throws -> Snapshot {
-        Snapshot(alerts: try await client.alerts(scope), fetchedAt: now, scopeKey: scope.key)
+    public static func load(
+        client: Alertmanager, pagerDuty: PagerDuty = PagerDuty(), scope: ValidatedScope, settings: MapSettings, now: Date = Date()
+    ) async throws -> Snapshot {
+        let alerts =
+            switch scope.scope.source {
+            case .alertmanager: try await client.alerts(scope)
+            case .pagerDuty: try await pagerDuty.alerts(scope)
+            }
+        return Snapshot(alerts: alerts, fetchedAt: now, scopeKey: scope.key, source: scope.scope.source)
     }
 }
 
@@ -141,9 +179,9 @@ public enum TreeBuilder {
             let score = score(alerts, settings, largest: largest, now: snapshot.fetchedAt)
             let label = alerts[0].value(settings.entityLabel)
             return TreeNode(
-                id: id, name: label.isEmpty ? "(no \(settings.entityLabel))" : label, kind: "Alert group",
+                id: id, name: label.isEmpty ? "(no \(settings.entityLabel))" : label, kind: "\(snapshot.source.noun.capitalized) group",
                 size: Score.tileSize(Double(alerts.count), largest: largest), score: score.value,
-                entityID: id, detail: "\(Format.count(alerts.count, "alert")) · \(score.text)", count: alerts.count,
+                entityID: id, detail: "\(Format.count(alerts.count, snapshot.source.noun)) · \(score.text)", count: alerts.count,
                 warningCount: Score.isMiddle(score.value) ? 1 : 0, criticalCount: Score.isTop(score.value) ? 1 : 0)
         }
 
@@ -156,10 +194,10 @@ public enum TreeBuilder {
                 let id = prefix + "\(label)=\(value)" + separator
                 return TreeNode.group(
                     id: "group:" + id, name: value.isEmpty ? "(no \(label))" : value, kind: label.capitalized,
-                    children: level(members, depth: depth + 1, prefix: id), noun: AppInfo.noun)
+                    children: level(members, depth: depth + 1, prefix: id), noun: snapshot.source.noun)
             }
         }
-        let root = TreeNode.group(id: "root", name: name, kind: "Scope", children: level(snapshot.alerts, depth: 0, prefix: ""), noun: AppInfo.noun)
+        let root = TreeNode.group(id: "root", name: name, kind: "Scope", children: level(snapshot.alerts, depth: 0, prefix: ""), noun: snapshot.source.noun)
         return root
     }
 
@@ -182,6 +220,7 @@ public enum TreeBuilder {
             return (top.score, top.title.lowercased())
         case .state:
             if alerts.contains(where: { $0.state == .active }) { return (1, "active") }
+            if alerts.contains(where: { $0.state == .acknowledged }) { return (0.5, "acknowledged") }
             if alerts.contains(where: { $0.state == .unprocessed }) { return (0.5, "unprocessed") }
             if alerts.contains(where: \.isSuppressed) { return (0, "suppressed") }
             return (nil, "unknown state")

@@ -25,7 +25,7 @@ private struct MapSummary: View {
 
     var body: some View {
         let mode = model.settings.mode
-        let legend = mode.legend
+        let legend = mode.legend(for: model.source)
         let top = node.leaves()
             .filter { ($0.score ?? 0) >= 0.5 }
             .sorted { ($0.score ?? 0, $1.name) > ($1.score ?? 0, $0.name) }
@@ -33,7 +33,7 @@ private struct MapSummary: View {
 
         Form {
             Section {
-                LabeledContent(AppInfo.noun.capitalized + "s", value: Format.number(Double(node.count)))
+                LabeledContent(model.source.noun.capitalized + "s", value: Format.number(Double(node.count)))
                 if !legend.middle.isEmpty { LabeledContent(legend.middle, value: "\(node.warningCount)") }
                 LabeledContent(legend.high, value: "\(node.criticalCount)")
             } header: {
@@ -64,7 +64,7 @@ private struct MapSummary: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                Text(mode.explanation).font(.caption).foregroundStyle(.secondary)
+                Text(mode.explanation(for: model.source)).font(.caption).foregroundStyle(.secondary)
                 ForEach(model.notes, id: \.self) { note in
                     Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
                 }
@@ -95,7 +95,7 @@ private struct MapSummary: View {
 
             if let scope = model.selectedScope {
                 Section("Scope") {
-                    LabeledContent("Alertmanager", value: scope.address)
+                    LabeledContent(scope.source.title, value: scope.address)
                     ForEach(scope.matchers) { matcher in
                         LabeledContent(matcher.label, value: "\(matcher.op.rawValue) \(matcher.value)")
                     }

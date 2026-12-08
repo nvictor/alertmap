@@ -1,0 +1,190 @@
+import Foundation
+
+public enum PagerDutyError: Error, Equatable, Sendable {
+    case missingKey
+    case unreachable(detail: String)
+    case timedOut
+    case unauthorized(status: Int)
+    case rateLimited
+    case rejected(status: Int, detail: String)
+    case tooMany(limit: Int)
+    case malformed(String)
+}
+
+extension PagerDutyError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .missingKey: "Add a PagerDuty API key"
+        case .unreachable: "Could not reach PagerDuty"
+        case .timedOut: "PagerDuty timed out"
+        case .unauthorized: "PagerDuty refused the API key"
+        case .rateLimited: "PagerDuty rate limit exceeded"
+        case .rejected(let status, _): "PagerDuty answered with HTTP \(status)"
+        case .tooMany: "Too many open incidents"
+        case .malformed: "The response is not from PagerDuty"
+        }
+    }
+
+    public var recoverySuggestion: String? {
+        switch self {
+        case .missingKey: "Enter a read-only REST API key in Settings → Scopes, on a PagerDuty scope."
+        case .unreachable(let detail): "Check the network connection. \(detail)"
+        case .timedOut: "Try again, or narrow the scope."
+        case .unauthorized(let status): "HTTP \(status). Check the API key in Settings → Scopes."
+        case .rateLimited: "Wait a minute, or refresh less often."
+        case .rejected(_, let detail), .malformed(let detail): detail
+        case .tooMany(let limit): "More than \(limit) incidents match. Narrow the scope."
+        }
+    }
+}
+
+/// Reads open incidents from the PagerDuty REST API v2. Only ever sends GET.
+public struct PagerDuty: Sendable {
+    public static let host = "api.pagerduty.com"
+    static let pageSize = 100
+    /// The API refuses requests where offset + limit goes past this.
+    static let maxIncidents = 10_000
+
+    private let transport: HTTPTransport
+    private let apiKey: @Sendable () -> String?
+    private let timeout: TimeInterval
+    private let maxBytes: Int
+
+    public init(
+        transport: HTTPTransport = URLSessionTransport(), apiKey: @escaping @Sendable () -> String? = { APIKeyStore.pagerDuty.load() },
+        timeout: TimeInterval = 30, maxBytes: Int = 48 << 20
+    ) {
+        self.transport = transport
+        self.apiKey = apiKey
+        self.timeout = timeout
+        self.maxBytes = maxBytes
+    }
+
+    /// Every scope matcher becomes a query parameter, so PagerDuty does the filtering.
+    static func incidentsURL(_ scope: ValidatedScope, offset: Int) -> URL {
+        var components = URLComponents(string: "https://\(host)/incidents")!
+        // `date_range=all` keeps incidents opened more than a month ago, which the default window drops.
+        var query = [
+            URLQueryItem(name: "statuses[]", value: "triggered"), URLQueryItem(name: "statuses[]", value: "acknowledged"),
+            URLQueryItem(name: "date_range", value: "all"), URLQueryItem(name: "limit", value: String(pageSize)),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        for matcher in scope.scope.matchers {
+            guard let field = PagerDutyField(rawValue: matcher.label) else { continue }
+            query.append(URLQueryItem(name: field.parameter, value: matcher.value))
+        }
+        components.queryItems = query
+        return components.url!
+    }
+
+    public func alerts(_ scope: ValidatedScope) async throws -> [Alert] {
+        // A scope validated for another backend carries matchers PagerDuty would not apply.
+        precondition(scope.dialect == .pagerDuty)
+        guard let key = apiKey(), !key.isEmpty else { throw PagerDutyError.missingKey }
+        let headers = ["Authorization": "Token token=\(key)", "Accept": "application/vnd.pagerduty+json;version=2"]
+        var alerts: [Alert] = []
+        var offset = 0
+        while true {
+            let page = try await page(Self.incidentsURL(scope, offset: offset), headers: headers)
+            alerts += page.incidents.map(\.alert)
+            guard page.more else { break }
+            offset += Self.pageSize
+            // A truncated map would look calmer than reality, so refuse instead.
+            guard offset < Self.maxIncidents else { throw PagerDutyError.tooMany(limit: Self.maxIncidents) }
+        }
+        // An incident can move between pages while they are being read.
+        var seen = Set<String>()
+        return alerts.filter { seen.insert($0.fingerprint).inserted }
+    }
+
+    private struct Page: Decodable {
+        var incidents: [Incident]
+        var more: Bool
+    }
+
+    private func page(_ url: URL, headers: [String: String]) async throws -> Page {
+        let data: Data
+        let status: Int
+        do {
+            (data, status) = try await transport.get(url, headers: headers, timeout: timeout)
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled: throw CancellationError()
+            case .timedOut: throw PagerDutyError.timedOut
+            default: throw PagerDutyError.unreachable(detail: error.localizedDescription)
+            }
+        }
+        guard data.count <= maxBytes else { throw PagerDutyError.rejected(status: status, detail: "The response is too large.") }
+        let preview = String(decoding: data.prefix(200), as: UTF8.self)
+        switch status {
+        case 200..<300: break
+        case 401, 403: throw PagerDutyError.unauthorized(status: status)
+        case 429: throw PagerDutyError.rateLimited
+        default: throw PagerDutyError.rejected(status: status, detail: preview)
+        }
+        do {
+            return try JSONDecoder().decode(Page.self, from: data)
+        } catch {
+            throw PagerDutyError.malformed("Expected a list of incidents. It starts with: \(preview)")
+        }
+    }
+}
+
+/// The only things a PagerDuty scope can match on: what the API filters by itself.
+public enum PagerDutyField: String, CaseIterable, Identifiable, Sendable {
+    case serviceID = "service_id"
+    case teamID = "team_id"
+    case urgency
+
+    public var id: String { rawValue }
+
+    var parameter: String {
+        switch self {
+        case .serviceID: "service_ids[]"
+        case .teamID: "team_ids[]"
+        case .urgency: "urgencies[]"
+        }
+    }
+}
+
+/// An incident, as much of it as the map uses.
+struct Incident: Decodable {
+    struct Reference: Decodable {
+        var summary: String?
+    }
+
+    var id: String
+    var title: String
+    var status: String
+    var urgency: String?
+    var incident_number: Int?
+    var created_at: String?
+    var updated_at: String?
+    var html_url: String?
+    var priority: Reference?
+    var service: Reference?
+    var escalation_policy: Reference?
+    var teams: [Reference]?
+
+    var alert: Alert {
+        var labels = ["alertname": title]
+        labels["service"] = service?.summary
+        labels["team"] = teams?.compactMap(\.summary).sorted().first
+        labels["escalation_policy"] = escalation_policy?.summary
+        labels["urgency"] = urgency
+        labels["priority"] = priority?.summary
+        // Priority is the better signal. Accounts without priorities still have urgency.
+        labels["severity"] = priority?.summary ?? urgency.map { $0 == "high" ? "critical" : "info" }
+        var annotations: [String: String] = [:]
+        if let incident_number { annotations["incident"] = "#\(incident_number)" }
+        let state: Alert.State =
+            switch status {
+            case "triggered": .active
+            case "acknowledged": .acknowledged
+            default: .unknown
+            }
+        return Alert(
+            fingerprint: id, labels: labels, annotations: annotations, startsAt: Alert.date(created_at),
+            updatedAt: Alert.date(updated_at), generatorURL: html_url, state: state)
+    }
+}

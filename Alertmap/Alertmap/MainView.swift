@@ -26,14 +26,15 @@ struct MainView: View {
     /// The active scope is always on screen: address and matchers.
     private var subtitle: String {
         guard let scope = model.selectedScope else { return "No scope" }
-        return "\(scope.address) · \(scope.summary)"
+        let mock = model.mockPagerDuty && scope.source == .pagerDuty ? "MOCK DATA · " : ""
+        return "\(mock)\(scope.address) · \(scope.summary)"
     }
 
     @ViewBuilder
     private var content: some View {
         switch model.phase {
         case .loading:
-            ProgressView("Loading \(AppInfo.noun)s…")
+            ProgressView("Loading \(model.source.noun)s…")
         case .blocked(let blocker):
             ContentUnavailableView {
                 Label(blocker.title, systemImage: blocker.symbol)
@@ -48,7 +49,7 @@ struct MainView: View {
             }
         case .loaded:
             if model.tree.children.isEmpty {
-                ContentUnavailableView(AppText.emptyTitle, systemImage: "square.dashed", description: Text(AppText.emptyDetail))
+                ContentUnavailableView(AppText.emptyTitle(model.source), systemImage: "square.dashed", description: Text(AppText.emptyDetail(model.source)))
             } else {
                 TreemapCanvas()
                     .id(model.zoomNode.id)
@@ -100,7 +101,7 @@ struct MainView: View {
 
             Menu {
                 Section("Group by, outermost first") {
-                    ForEach(model.settings.grouping, id: \.self) { label in
+                    ForEach(model.mapSettings.grouping, id: \.self) { label in
                         Button {
                             model.toggleGrouping(label)
                         } label: {
@@ -108,7 +109,7 @@ struct MainView: View {
                         }
                     }
                 }
-                let others = (model.snapshot?.groupingCandidates ?? []).filter { !model.settings.grouping.contains($0) }
+                let others = (model.snapshot?.groupingCandidates ?? []).filter { !model.mapSettings.grouping.contains($0) }
                 if !others.isEmpty {
                     Section("Available in this scope") {
                         ForEach(others, id: \.self) { label in
@@ -119,7 +120,7 @@ struct MainView: View {
             } label: {
                 Label("Group By", systemImage: "square.grid.2x2")
             }
-            .help(model.settings.grouping.isEmpty ? "Not grouped" : "Grouped by \(model.settings.grouping.joined(separator: ", "))")
+            .help(model.mapSettings.grouping.isEmpty ? "Not grouped" : "Grouped by \(model.mapSettings.grouping.joined(separator: ", "))")
 
             Button {
                 model.reload()
@@ -149,7 +150,7 @@ private struct PathBar: View {
     var body: some View {
         let path = model.breadcrumb
         let node = model.zoomNode
-        let legend = model.settings.mode.legend
+        let legend = model.settings.mode.legend(for: model.source)
         HStack(spacing: 4) {
             Button {
                 model.zoomOut()
@@ -184,7 +185,7 @@ private struct PathBar: View {
                 Text("Updated \(snapshot.fetchedAt.formatted(date: .omitted, time: .standard))")
                     .foregroundStyle(model.refreshError == nil ? .tertiary : .secondary)
                     .padding(.trailing, 6)
-                Text(Format.count(node.count, AppInfo.noun)).foregroundStyle(.secondary)
+                Text(Format.count(node.count, model.source.noun)).foregroundStyle(.secondary)
                 if !legend.middle.isEmpty {
                     Count(value: node.warningCount, label: legend.middle.lowercased(), color: model.palette.fill(0.5))
                 }

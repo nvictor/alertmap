@@ -3,12 +3,19 @@ import SwiftUI
 
 /// Everything that is about alerts rather than about the map. The other files are the same in Logmap and Tracemap.
 enum AppText {
-    static let emptyTitle = "No matching alerts"
-    static let emptyDetail =
-        "Alertmanager reports no alerts for this scope. That is not proof the environment is healthy: alerts may be missing, misrouted, or labeled differently."
+    static func emptyTitle(_ source: AlertSource) -> String { "No matching \(source.noun)s" }
+
+    static func emptyDetail(_ source: AlertSource) -> String {
+        switch source {
+        case .alertmanager:
+            "Alertmanager reports no alerts for this scope. That is not proof the environment is healthy: alerts may be missing, misrouted, or labeled differently."
+        case .pagerDuty:
+            "PagerDuty reports no open incidents for this scope. That is not proof the environment is healthy: check the service and team IDs."
+        }
+    }
 }
 
-/// Alertmap has no time window: Alertmanager only knows the present.
+/// Alertmap has no time window: it only shows what is open now.
 struct ToolbarExtras: View {
     var body: some View { EmptyView() }
 }
@@ -59,16 +66,21 @@ struct EntityDetail: View {
     }
 
     var body: some View {
-        if let snapshot = model.snapshot, let group = TreeBuilder.entity(entityID, in: snapshot, settings: model.settings) {
+        if let snapshot = model.snapshot, let group = TreeBuilder.entity(entityID, in: snapshot, settings: model.mapSettings) {
             Form {
                 Section {
                     ForEach(group.path, id: \.label) { step in
                         LabeledContent(step.label, value: step.value.isEmpty ? "(none)" : step.value)
                     }
-                    LabeledContent("Active", value: "\(group.alerts.filter { $0.state == .active }.count)")
-                    LabeledContent("Suppressed", value: "\(group.alerts.filter(\.isSuppressed).count)")
+                    if model.source == .pagerDuty {
+                        LabeledContent("Triggered", value: "\(group.alerts.filter { $0.state == .active }.count)")
+                        LabeledContent("Acknowledged", value: "\(group.alerts.filter { $0.state == .acknowledged }.count)")
+                    } else {
+                        LabeledContent("Active", value: "\(group.alerts.filter { $0.state == .active }.count)")
+                        LabeledContent("Suppressed", value: "\(group.alerts.filter(\.isSuppressed).count)")
+                    }
                 } header: {
-                    EntityHeader(title: group.name.isEmpty ? "(no \(model.settings.entityLabel))" : group.name, subtitle: Format.count(group.alerts.count, "alert instance"))
+                    EntityHeader(title: group.name.isEmpty ? "(no \(model.settings.entityLabel))" : group.name, subtitle: Format.count(group.alerts.count, model.source == .pagerDuty ? "incident" : "alert instance"))
                 }
                 Section("Instances") {
                     ForEach(group.alerts) { alert in
@@ -126,7 +138,8 @@ private struct AlertRow: View {
     }
 
     private func subtitle(_ tier: SeverityConfig.Tier?) -> String {
-        var parts = [tier?.title ?? "Unknown severity", item.state.title]
+        let state = model.source == .pagerDuty && item.state == .active ? "Triggered" : item.state.title
+        var parts = [tier?.title ?? "Unknown severity", state]
         if let starts = item.startsAt { parts.append("for \(Format.age(now.timeIntervalSince(starts)))") }
         return parts.joined(separator: " · ")
     }

@@ -1,12 +1,14 @@
 import Foundation
 
-/// One alert instance as Alertmanager reports it. Not an alert rule.
+/// One alert instance from Alertmanager, or one open PagerDuty incident. Not an alert rule.
 public struct Alert: Decodable, Sendable, Hashable, Identifiable {
     public enum State: String, Sendable, Hashable {
         /// Firing and notifying.
         case active
         /// Firing, but silenced, inhibited, or muted. Not resolved.
         case suppressed
+        /// A PagerDuty incident someone has taken. Still open.
+        case acknowledged
         /// Received, not yet routed.
         case unprocessed
         case unknown
@@ -15,6 +17,7 @@ public struct Alert: Decodable, Sendable, Hashable, Identifiable {
             switch self {
             case .active: "Active"
             case .suppressed: "Suppressed"
+            case .acknowledged: "Acknowledged"
             case .unprocessed: "Unprocessed"
             case .unknown: "Unknown state"
             }
@@ -118,7 +121,7 @@ public struct SeverityConfig: Codable, Equatable, Sendable {
     public var label = "severity"
     public var critical = ["critical", "crit", "page", "fatal", "emergency", "p1", "sev1"]
     public var warning = ["warning", "warn", "error", "high", "major", "p2", "sev2"]
-    public var info = ["info", "informational", "notice", "low", "minor", "none", "p3", "p4", "sev3"]
+    public var info = ["info", "informational", "notice", "low", "minor", "none", "p3", "p4", "p5", "sev3"]
 
     public init() {}
 

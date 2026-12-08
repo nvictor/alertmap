@@ -32,7 +32,7 @@ extension AlertmanagerError: LocalizedError {
 
 /// Performs one GET. Tests replace this with canned responses.
 public protocol HTTPTransport: Sendable {
-    func get(_ url: URL, timeout: TimeInterval) async throws -> (Data, status: Int)
+    func get(_ url: URL, headers: [String: String], timeout: TimeInterval) async throws -> (Data, status: Int)
 }
 
 public struct URLSessionTransport: HTTPTransport {
@@ -40,9 +40,10 @@ public struct URLSessionTransport: HTTPTransport {
 
     public init() {}
 
-    public func get(_ url: URL, timeout: TimeInterval) async throws -> (Data, status: Int) {
+    public func get(_ url: URL, headers: [String: String], timeout: TimeInterval) async throws -> (Data, status: Int) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         let (data, response) = try await session.data(for: request)
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
@@ -76,7 +77,7 @@ public struct Alertmanager: Sendable {
         let data: Data
         let status: Int
         do {
-            (data, status) = try await transport.get(Self.alertsURL(scope), timeout: timeout)
+            (data, status) = try await transport.get(Self.alertsURL(scope), headers: [:], timeout: timeout)
         } catch let error as URLError {
             switch error.code {
             case .cancelled: throw CancellationError()

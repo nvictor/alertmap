@@ -8,6 +8,7 @@ import Testing
 final class MockTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URL] = []
+    private var recordedHeaders: [[String: String]] = []
     let respond: @Sendable (URL) throws -> (Data, status: Int)
 
     init(respond: @escaping @Sendable (URL) throws -> (Data, status: Int)) {
@@ -19,9 +20,13 @@ final class MockTransport: HTTPTransport, @unchecked Sendable {
     }
 
     var requests: [URL] { lock.withLock { recorded } }
+    var headers: [[String: String]] { lock.withLock { recordedHeaders } }
 
-    func get(_ url: URL, timeout: TimeInterval) async throws -> (Data, status: Int) {
-        lock.withLock { recorded.append(url) }
+    func get(_ url: URL, headers: [String: String], timeout: TimeInterval) async throws -> (Data, status: Int) {
+        lock.withLock {
+            recorded.append(url)
+            recordedHeaders.append(headers)
+        }
         return try respond(url)
     }
 }

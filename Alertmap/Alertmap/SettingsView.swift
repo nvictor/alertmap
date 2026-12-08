@@ -47,6 +47,8 @@ private struct ScopeSettings: View {
     @State private var exporting: ScopesDocument?
     @State private var pending: (data: Data, count: Int)?
     @State private var fileError: String?
+    @State private var apiKey = ""
+    @State private var keyStatus = ""
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -77,7 +79,7 @@ private struct ScopeSettings: View {
             } else {
                 ContentUnavailableView(
                     "No scope selected", systemImage: "scope",
-                    description: Text("A scope names the Alertmanager host and port, and the matchers every query must carry."))
+                    description: Text("A scope names where alerts come from, and the matchers every query must carry."))
             }
         }
         .frame(height: 430)
@@ -154,21 +156,31 @@ private struct ScopeSettings: View {
                 TextField("Name", text: $draft.name, prompt: Text("Payments Production"))
             }
             Section {
-                TextField("Host", text: $draft.host, prompt: Text(Scope.defaultHost))
-                TextField("Port", text: port, prompt: Text(String(Scope.defaultPort)))
-            } header: {
-                Text("Alertmanager")
-            } footer: {
-                Text("The local end of a port-forward, such as `kubectl port-forward svc/alertmanager 9093`. Connects over HTTP.")
+                Picker("Source", selection: source) {
+                    ForEach(AlertSource.allCases) { Text($0.title).tag($0) }
+                }
+            }
+            if draft.source == .alertmanager {
+                alertmanagerFields
+            } else {
+                pagerDutyFields
             }
             Section {
                 ForEach($draft.matchers) { $matcher in
                     HStack(spacing: 6) {
-                        TextField("Label", text: $matcher.label, prompt: Text(AppInfo.matcherHint)).labelsHidden().frame(minWidth: 190)
-                        Picker("Operator", selection: $matcher.op) {
-                            ForEach(MatchOperator.allCases) { Text($0.rawValue).tag($0) }
+                        if draft.source == .alertmanager {
+                            TextField("Label", text: $matcher.label, prompt: Text(AppInfo.matcherHint)).labelsHidden().frame(minWidth: 190)
+                            Picker("Operator", selection: $matcher.op) {
+                                ForEach(MatchOperator.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            .labelsHidden().frame(width: 62)
+                        } else {
+                            Picker("Field", selection: $matcher.label) {
+                                ForEach(PagerDutyField.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .labelsHidden().frame(width: 190)
+                            Text("=").frame(width: 62)
                         }
-                        .labelsHidden().frame(width: 62)
                         TextField("Value", text: $matcher.value, prompt: Text("value")).labelsHidden()
                         Button {
                             draft.matchers.removeAll { $0.id == matcher.id }
@@ -178,11 +190,15 @@ private struct ScopeSettings: View {
                         .buttonStyle(.borderless).help("Remove matcher")
                     }
                 }
-                Button("Add Matcher") { draft.matchers.append(Matcher(label: "", value: "")) }
+                Button("Add Matcher") { draft.matchers.append(newMatcher(draft.source)) }
             } header: {
                 Text("Matchers")
             } footer: {
-                Text("All matchers are sent with every query, so the backend only returns this subset. A scope that matches everything is refused.")
+                if draft.source == .alertmanager {
+                    Text("All matchers are sent with every query, so the backend only returns this subset. A scope that matches everything is refused.")
+                } else {
+                    Text("At least one service_id or team_id. Values of the same field add up, different fields narrow. urgency is high or low.")
+                }
             }
             Section {
                 HStack {
@@ -200,6 +216,58 @@ private struct ScopeSettings: View {
                 }
             }
         }
+    }
+
+    private var alertmanagerFields: some View {
+        Section {
+            TextField("Host", text: $draft.host, prompt: Text(Scope.defaultHost))
+            TextField("Port", text: port, prompt: Text(String(Scope.defaultPort)))
+        } header: {
+            Text("Alertmanager")
+        } footer: {
+            Text("The local end of a port-forward, such as `kubectl port-forward svc/alertmanager 9093`. Connects over HTTP.")
+        }
+    }
+
+    /// One key for every PagerDuty scope, saved on its own and not part of the scope.
+    private var pagerDutyFields: some View {
+        Section {
+            if model.mockPagerDuty {
+                Text("Mock mode: no key is needed and nothing is sent to PagerDuty.").foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    SecureField("API key", text: $apiKey, prompt: Text("Leave empty to remove"))
+                    Button("Save Key") { saveKey() }
+                }
+                if !keyStatus.isEmpty { Text(keyStatus).font(.caption).foregroundStyle(.secondary) }
+            }
+        } header: {
+            Text("PagerDuty")
+        } footer: {
+            Text("A read-only REST API key, kept in the keychain and shared by all PagerDuty scopes. Connects to \(PagerDuty.host).")
+        }
+    }
+
+    private func saveKey() {
+        let saved = APIKeyStore.pagerDuty.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        keyStatus = saved ? (apiKey.isEmpty ? "Key removed" : "Key saved") : "The keychain refused the key"
+        apiKey = ""
+        if saved { model.reload() }
+    }
+
+    /// Matchers do not carry over between sources, because their labels mean different things.
+    private var source: Binding<AlertSource> {
+        Binding(
+            get: { draft.source },
+            set: {
+                guard $0 != draft.source else { return }
+                draft.source = $0
+                draft.matchers = [newMatcher($0)]
+            })
+    }
+
+    private func newMatcher(_ source: AlertSource) -> Matcher {
+        Matcher(label: source == .pagerDuty ? PagerDutyField.serviceID.rawValue : "", value: "")
     }
 
     private var isSaved: Bool { model.scopes.first { $0.id == draft.id } == draft }

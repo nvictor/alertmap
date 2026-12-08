@@ -1,13 +1,13 @@
 # Alertmap
 
-Alertmanager alerts at a glance.
+Alertmanager alerts and PagerDuty incidents at a glance.
 
 Every alert group is a tile in a treemap. Tile size shows how many alerts are in the group. Color shows severity, state, duration, or volume.
 
 ![Alertmap showing alert groups by severity](docs/demo.png)
 
 - Group alerts by label and inspect individual alert instances.
-- Read-only. Alertmap connects to Alertmanager at a host and port you choose, normally a port-forward.
+- Read-only. Alertmap connects to Alertmanager at a host and port you choose (normally a port-forward), or to the PagerDuty REST API.
 
 Requires macOS 15.5 or later and Apple Silicon.
 
@@ -20,3 +20,17 @@ Requires macOS 15.5 or later and Apple Silicon.
    ```
 
 2. In **Settings → Scopes**, create a scope with that host and port, and at least one matcher.
+
+## PagerDuty
+
+1. In **Settings → Scopes**, create a scope and set **Source** to PagerDuty.
+2. Save a read-only REST API key.
+3. Add at least one `service_id` or `team_id` matcher.
+
+To try it without an account, run with a built-in mock. Your saved scopes are not touched.
+
+```bash
+open -n Alertmap.app --args --mock-pagerduty
+```
+
+The PagerDuty client has only been tested against the mock, not a real account.
