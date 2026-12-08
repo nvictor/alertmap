@@ -44,6 +44,8 @@ public struct PagerDuty: Sendable {
     static let pageSize = 100
     /// The API refuses requests where offset + limit goes past this.
     static let maxIncidents = 10_000
+    /// How long before the resolved window an incident may have opened and still be found. Searching all history times out.
+    static let resolvedLookback: TimeInterval = 30 * 24 * 3600
 
     private let transport: HTTPTransport
     private let apiKey: @Sendable () -> String?
@@ -61,16 +63,22 @@ public struct PagerDuty: Sendable {
     }
 
     /// Every scope matcher becomes a query parameter, so PagerDuty does the filtering.
-    static func incidentsURL(_ scope: ValidatedScope, offset: Int, resolved: Bool = false) -> URL {
+    static func incidentsURL(_ scope: ValidatedScope, offset: Int, resolvedSince: Date? = nil, now: Date = Date()) -> URL {
         var components = URLComponents(string: "https://\(host)/incidents")!
-        // `date_range=all` keeps incidents opened more than a month ago, which the default window drops.
-        var query = (resolved ? ["resolved"] : ["triggered", "acknowledged"]).map { URLQueryItem(name: "statuses[]", value: $0) }
-        // Newest first, so reading can stop at the cutoff. `since` is not documented to filter on the resolution time.
-        if resolved { query.append(URLQueryItem(name: "sort_by", value: "resolved_at:desc")) }
-        query += [
-            URLQueryItem(name: "date_range", value: "all"), URLQueryItem(name: "limit", value: String(pageSize)),
-            URLQueryItem(name: "offset", value: String(offset)),
-        ]
+        var query = (resolvedSince != nil ? ["resolved"] : ["triggered", "acknowledged"]).map { URLQueryItem(name: "statuses[]", value: $0) }
+        query += [URLQueryItem(name: "limit", value: String(pageSize)), URLQueryItem(name: "offset", value: String(offset))]
+        if let resolvedSince {
+            let date = ISO8601DateFormatter()
+            // Newest first, so reading can stop at the cutoff. `since` is not documented to filter on the resolution time.
+            query += [
+                URLQueryItem(name: "sort_by", value: "resolved_at:desc"),
+                URLQueryItem(name: "since", value: date.string(from: resolvedSince.addingTimeInterval(-resolvedLookback))),
+                URLQueryItem(name: "until", value: date.string(from: now)),
+            ]
+        } else {
+            // Keeps incidents opened more than a month ago, which the default window drops.
+            query.append(URLQueryItem(name: "date_range", value: "all"))
+        }
         for matcher in scope.scope.matchers {
             guard let field = PagerDutyField(rawValue: matcher.label) else { continue }
             query.append(URLQueryItem(name: field.parameter, value: matcher.value))
@@ -79,14 +87,15 @@ public struct PagerDuty: Sendable {
         return components.url!
     }
 
-    /// Open incidents of any age, plus those resolved at or after `resolvedSince` when it is set.
-    public func alerts(_ scope: ValidatedScope, resolvedSince: Date? = nil) async throws -> [Alert] {
+    /// Open incidents of any age, plus those resolved at or after `resolvedSince` when it is set,
+    /// if they opened within `resolvedLookback` before it.
+    public func alerts(_ scope: ValidatedScope, resolvedSince: Date? = nil, now: Date = Date()) async throws -> [Alert] {
         // A scope validated for another backend carries matchers PagerDuty would not apply.
         precondition(scope.dialect == .pagerDuty)
         guard let key = apiKey(), !key.isEmpty else { throw PagerDutyError.missingKey }
         let headers = ["Authorization": "Token token=\(key)", "Accept": "application/vnd.pagerduty+json;version=2"]
         let open = try await incidents(scope, headers: headers)
-        let resolved = if let resolvedSince { try await incidents(scope, headers: headers, resolvedSince: resolvedSince) } else { [Incident]() }
+        let resolved = if let resolvedSince { try await incidents(scope, headers: headers, resolvedSince: resolvedSince, now: now) } else { [Incident]() }
         // An incident can move between pages, or be resolved between the two reads. The resolved copy is newer.
         var seen = Set(resolved.map(\.id))
         let stillOpen = open.filter { seen.insert($0.id).inserted }
@@ -94,11 +103,11 @@ public struct PagerDuty: Sendable {
         return (stillOpen + resolved.filter { seen.insert($0.id).inserted }).map(\.alert)
     }
 
-    private func incidents(_ scope: ValidatedScope, headers: [String: String], resolvedSince: Date? = nil) async throws -> [Incident] {
+    private func incidents(_ scope: ValidatedScope, headers: [String: String], resolvedSince: Date? = nil, now: Date = Date()) async throws -> [Incident] {
         var incidents: [Incident] = []
         var offset = 0
         while true {
-            let page = try await page(Self.incidentsURL(scope, offset: offset, resolved: resolvedSince != nil), headers: headers)
+            let page = try await page(Self.incidentsURL(scope, offset: offset, resolvedSince: resolvedSince, now: now), headers: headers)
             if let resolvedSince {
                 for incident in page.incidents {
                     guard let resolvedAt = Alert.date(incident.resolved_at) else {

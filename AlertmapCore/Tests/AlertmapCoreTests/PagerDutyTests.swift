@@ -82,13 +82,15 @@ private func valid(_ matchers: [Matcher] = [Matcher(label: "team_id", value: "PT
 
     @Test func resolvedIncidentsAreBoundedByResolutionTime() async throws {
         let day = now.addingTimeInterval(-24 * 3600)
-        let recent = try await mock.alerts(valid(), resolvedSince: day)
+        let recent = try await mock.alerts(valid(), resolvedSince: day, now: now)
         #expect(recent.count == 20)
-        // Opened months ago, resolved today.
+        // Opened weeks ago, resolved today.
         #expect(recent.contains { $0.name == "Certificate rotation overdue" && $0.state == .resolved })
+        // Opened further back than the search goes.
+        #expect(!recent.contains { $0.name == "Retired host still paging" })
         let batch = try valid([Matcher(label: "service_id", value: "PBATCH")])
-        #expect(try await mock.alerts(batch, resolvedSince: day).count == 2)
-        #expect(try await mock.alerts(batch, resolvedSince: now.addingTimeInterval(-168 * 3600)).count == 3)
+        #expect(try await mock.alerts(batch, resolvedSince: day, now: now).count == 2)
+        #expect(try await mock.alerts(batch, resolvedSince: now.addingTimeInterval(-168 * 3600), now: now).count == 3)
     }
 
     @Test func resolvedPagingStopsAtTheCutoff() async throws {
@@ -101,6 +103,9 @@ private func valid(_ matchers: [Matcher] = [Matcher(label: "team_id", value: "PT
         #expect(try await client.alerts(valid(), resolvedSince: now).isEmpty)
         #expect(transport.requests.count == 2)
         #expect(transport.requests[1].query()?.contains("sort_by=resolved_at:desc") == true)
+        #expect(transport.requests[0].query()?.contains("date_range=all") == true)
+        #expect(transport.requests[1].query()?.contains("date_range") == false)
+        #expect(transport.requests[1].query()?.contains("since=") == true)
     }
 
     @Test func resolvedIncidentsNeverColorATileAsOpen() {
@@ -117,10 +122,10 @@ private func valid(_ matchers: [Matcher] = [Matcher(label: "team_id", value: "PT
     @Test func resolvedWindowIsOptionalInSavedSettings() throws {
         var settings = MapSettings()
         let saved = try JSONEncoder().encode(settings)
-        #expect(String(decoding: saved, as: UTF8.self).contains("pagerDutyResolvedHours") == false)
-        #expect(try JSONDecoder().decode(MapSettings.self, from: saved).pagerDutyResolvedHours == nil)
-        settings.pagerDutyResolvedHours = 24
-        #expect(settings.resolved(for: .pagerDuty).queryKey == "resolved:24")
+        #expect(String(decoding: saved, as: UTF8.self).contains("pagerDutyResolvedMinutes") == false)
+        #expect(try JSONDecoder().decode(MapSettings.self, from: saved).pagerDutyResolvedMinutes == nil)
+        settings.pagerDutyResolvedMinutes = 15
+        #expect(settings.resolved(for: .pagerDuty).queryKey == "resolved:15")
         #expect(settings.resolved(for: .alertmanager).queryKey == "")
     }
 

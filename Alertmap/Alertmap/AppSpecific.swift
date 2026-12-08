@@ -19,18 +19,23 @@ enum AppText {
 struct ToolbarExtras: View {
     @Environment(AppModel.self) private var model
 
+    private static let windows: [(minutes: Int, title: String)] = [
+        (15, "15 minutes"), (30, "30 minutes"), (60, "hour"), (180, "3 hours"), (360, "6 hours"), (1440, "24 hours"), (10080, "7 days"),
+    ]
+
     var body: some View {
         @Bindable var model = model
         if model.source == .pagerDuty {
             Menu {
-                Picker("Incidents", selection: $model.settings.pagerDutyResolvedHours) {
+                Picker("Incidents", selection: $model.settings.pagerDutyResolvedMinutes) {
                     Text("Open only").tag(Int?.none)
-                    Text("Open and resolved in the last 24 hours").tag(Int?.some(24))
-                    Text("Open and resolved in the last 7 days").tag(Int?.some(168))
+                    ForEach(Self.windows, id: \.minutes) { window in
+                        Text("Open and resolved in the last \(window.title)").tag(Int?.some(window.minutes))
+                    }
                 }
                 .pickerStyle(.inline)
             } label: {
-                Label("Include Resolved", systemImage: model.settings.pagerDutyResolvedHours == nil ? "checkmark.circle" : "checkmark.circle.fill")
+                Label("Include Resolved", systemImage: model.settings.pagerDutyResolvedMinutes == nil ? "checkmark.circle" : "checkmark.circle.fill")
             }
             .help("Include resolved incidents")
         }

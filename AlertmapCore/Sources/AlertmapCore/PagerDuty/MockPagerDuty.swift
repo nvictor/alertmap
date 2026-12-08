@@ -40,7 +40,8 @@ public struct MockPagerDuty: HTTPTransport {
         Row(title: "Synthetic checkout failed", service: checkout, urgency: "low", priority: "P4", status: "acknowledged", count: 4, hours: 26),
         Row(title: "Nightly export did not finish", service: batch, urgency: "low", priority: "P3", status: "triggered", count: 2, hours: 9),
         Row(title: "Ledger disk pressure", service: payments, urgency: "high", priority: "P1", status: "resolved", count: 2, hours: 5, resolvedHours: 2),
-        Row(title: "Certificate rotation overdue", service: checkout, urgency: "low", priority: nil, status: "resolved", count: 1, hours: 2000, resolvedHours: 3),
+        Row(title: "Certificate rotation overdue", service: checkout, urgency: "low", priority: nil, status: "resolved", count: 1, hours: 500, resolvedHours: 3),
+        Row(title: "Retired host still paging", service: checkout, urgency: "low", priority: nil, status: "resolved", count: 1, hours: 2000, resolvedHours: 1),
         Row(title: "Export queue backlog", service: batch, urgency: "low", priority: "P3", status: "resolved", count: 1, hours: 100, resolvedHours: 72),
     ]
 
@@ -85,6 +86,8 @@ public struct MockPagerDuty: HTTPTransport {
             allows("statuses[]", $0.status) && allows("service_ids[]", $0.service.id)
                 && allows("team_ids[]", $0.service.teamID) && allows("urgencies[]", $0.urgency)
         }
+        // `since` is taken to filter on the creation time. RFC 3339 in one time zone compares as text.
+        if let since = values("since").first { matching = matching.filter { ($0.json["created_at"] as? String ?? "") >= since } }
         if values("sort_by") == ["resolved_at:desc"] {
             // RFC 3339 in one time zone sorts as text.
             matching.sort { ($0.json["resolved_at"] as? String ?? "") > ($1.json["resolved_at"] as? String ?? "") }

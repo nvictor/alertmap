@@ -82,7 +82,7 @@ public struct MapSettings: Codable, Equatable, Sendable {
     /// The hierarchy for PagerDuty scopes, which have services rather than namespaces. Nil until changed.
     public var pagerDutyGrouping: [String]?
     /// How far back to include resolved PagerDuty incidents. Nil shows open incidents only.
-    public var pagerDutyResolvedHours: Int?
+    public var pagerDutyResolvedMinutes: Int?
     /// The label that names a tile. Alerts sharing it (inside one group) form one tile.
     public var entityLabel = "alertname"
     public var severity = SeverityConfig()
@@ -98,7 +98,7 @@ public struct MapSettings: Codable, Equatable, Sendable {
         if source == .pagerDuty {
             resolved.grouping = pagerDutyGrouping ?? ["service"]
         } else {
-            resolved.pagerDutyResolvedHours = nil
+            resolved.pagerDutyResolvedMinutes = nil
         }
         return resolved
     }
@@ -108,7 +108,7 @@ public struct MapSettings: Codable, Equatable, Sendable {
     }
 
     /// Changes here need new data. Everything in Alertmap is computed locally from the scoped alerts.
-    public var queryKey: String { pagerDutyResolvedHours.map { "resolved:\($0)" } ?? "" }
+    public var queryKey: String { pagerDutyResolvedMinutes.map { "resolved:\($0)" } ?? "" }
 }
 
 /// Everything one scoped refresh returned.
@@ -156,7 +156,7 @@ public enum Loader {
             switch scope.scope.source {
             case .alertmanager: try await client.alerts(scope)
             case .pagerDuty:
-                try await pagerDuty.alerts(scope, resolvedSince: settings.pagerDutyResolvedHours.map { now.addingTimeInterval(-Double($0) * 3600) })
+                try await pagerDuty.alerts(scope, resolvedSince: settings.pagerDutyResolvedMinutes.map { now.addingTimeInterval(-Double($0) * 60) }, now: now)
             }
         return Snapshot(alerts: alerts, fetchedAt: now, scopeKey: scope.key, source: scope.scope.source)
     }
