@@ -17,6 +17,7 @@ struct AlertmapApp: App {
         Settings {
             SettingsView().environment(model).environmentObject(updater)
         }
+        .windowResizability(.contentSize)
     }
 }
 
