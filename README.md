@@ -34,5 +34,3 @@ To try it without an account, run with a built-in mock. Your saved scopes are no
 ```bash
 open -n Alertmap.app --args --mock-pagerduty
 ```
-
-The PagerDuty client has only been tested against the mock, not a real account.
