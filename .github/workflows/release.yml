@@ -200,7 +200,7 @@ jobs:
 
       - name: Upload DMG as workflow artifact
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.APP }}-dmg
           path: build/${{ env.APP }}.dmg
